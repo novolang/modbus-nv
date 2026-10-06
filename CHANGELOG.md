@@ -5,6 +5,29 @@ All notable changes to modbus-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.0.3 — 2026-10-06
+
+README and comments only.  No signature, type or effect row changed, and
+every body is still `todo()`.
+
+### Changed
+
+- The README's "Running on a microcontroller" section says what the
+  registry shows: the embedded and rt tiers list the six modules other
+  than `mbclient`, and the system, wasm and app tiers list all seven.
+  Version 0.0.2 was published on 2026-09-15, before the registry
+  measured tiers per module (2026-09-23), so its page listed no device
+  tier.  This release is the first whose page shows the split.
+- The example carries the interface stamp beside it.
+- The README names the language's fixed-capacity collections (SPEC
+  section 14.8) for a gateway's frame buffers.  It named heapless-nv,
+  which is withdrawn.
+- Sentences about this project's state moved here from the README.  On
+  2026-10-06 the standard library has sockets and files and no surface
+  for a baud rate, a parity setting or an inter-character timeout, which
+  is why `mbclient` is TCP only.  The probe command in the README was run
+  against this release on that date.
+
 ## 0.0.2 — 2026-09-15
 
 README rewritten to the package README style guide (docs/writing-a-readme.md); no change to the interface.

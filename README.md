@@ -74,6 +74,8 @@ novo pkg add modbus-nv
 
 ## Example
 
+This example compiles; every call in it panics until 0.1.0.
+
 ```novo
 use std.bytes
 use mbclient
@@ -204,24 +206,27 @@ does not. It covers `mbpdu`, `mbrtu` and `mbtcp`.
 novo build --target=nrf52-qemu tests/embedded_probe.nv
 ```
 
-That command was run against this release. It produces a Cortex-M4
-executable, `embedded_probe.elf`. The probe builds; it is not run, because
-every function it calls is a `todo()` that would panic on the first line.
+The command produces a Cortex-M4 executable, `embedded_probe.elf`. The probe
+builds and is not run, because every function it calls is a `todo()` that
+would panic on the first line.
 
 `mbclient` is outside the claim. It opens a socket and reads a clock, and one
 host-only function anywhere in a compilation unit is an undefined symbol at
-link time on a device, whether or not the firmware calls it. `mbcrc` is
+link time on a device, whether or not the firmware calls it. The manifest
+names it in `host_modules`, so a device build leaves it out. `mbcrc` is
 outside the probe as well, which is why every other module takes a checksum
 as a number.
 
+The registry measures the tiers per module, and its page for this package
+shows the split: the embedded and rt tiers list `mbcrc`, `mberr`, `mbmap`,
+`mbpdu`, `mbrtu` and `mbtcp`, and `mbclient` is absent from them. The system,
+wasm and app tiers cover all seven.
+
 ## What is not included
 
-- **A serial port.** The standard library has sockets and files and no
-  surface for a baud rate, a parity setting or an inter-character timeout.
-  `mbclient` is therefore TCP only, and an RTU client on a host brings its
-  own transport through `mbclient.MbTransport[e]`. For a protocol whose
-  serial half is the older and more widely deployed one, this is the largest
-  gap the package meets.
+- **A serial port.** `mbclient` is TCP only. An RTU client on a host brings
+  its own serial transport, with its baud rate, parity and inter-character
+  timeout, through `mbclient.MbTransport[e]`.
 - **The file-access and diagnostic function codes**, which are 7, 8, 11, 12,
   17, 20, 21 and 43. The nine implemented here are what a sensor, a drive and
   a gateway use. The rest are per-vendor in practice, and each would be a
@@ -245,8 +250,9 @@ as a number.
 - [can-nv](https://novo-lang.org/packages/can-nv) is the other industrial bus
   on the registry. CAN is a broadcast with no addresses in it and no
   request-and-reply. Modbus is one client asking one server.
-- [heapless-nv](https://novo-lang.org/packages/heapless-nv) is where a
-  gateway's frame buffers come from, on a part with no allocator.
+- The language's fixed-capacity collections, `Vec[T; N]` and its family
+  (SPEC section 14.8), are where a gateway's frame buffers come from on a
+  part with no allocator.
 - [bitfield-nv](https://novo-lang.org/packages/bitfield-nv) describes a
   register's bits. A holding register that packs several values is the same
   shape as a hardware register.
