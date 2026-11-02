@@ -1,15 +1,10 @@
 [package]
 name        = "modbus-nv"
-version     = "0.0.3"
-description = "Modbus RTU and TCP: the protocol data unit for function codes 1 to 6, 15, 16 and 23 with the per-code count limits a conforming server enforces, exceptions as responses rather than errors, RTU framing with CRC-16/MODBUS and the inter-frame silence as a number the caller times, the TCP MBAP header, a server-side address map with a handler trait, and a client over sockets.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "Modbus RTU and TCP: the protocol data unit for function codes 1 to 6, 15, 16 and 23 with the per-code count limits a conforming server enforces, exceptions as responses rather than errors, RTU framing with CRC-16/MODBUS and the inter-frame silence as a number the caller times, the TCP MBAP header, a server-side address map with a handler trait, and a client over sockets."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+stability   = "experimental"
 
 # `core`, with one host module named below.
 #
@@ -28,15 +23,16 @@ layer       = "core"
 # `mbclient` is the one module that performs: a TCP socket and the
 # clock a request timeout needs.  `[net, time]`, and nothing else — an
 # RTU client over a serial port is the caller's transport, declared
-# where that transport is.
-host_modules = ["mbclient"]
+# where that transport is.  `mbcrc` is the one module that names crc-nv,
+# whose tables are lists, so the device build leaves it out too.
+host_modules = ["mbclient", "mbcrc"]
 
 category    = "embedded"
 
 tags        = ["modbus", "modbus-rtu", "modbus-tcp", "rs485", "plc", "scada", "gateway", "embedded"]
 repository  = "https://github.com/novolang/modbus-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

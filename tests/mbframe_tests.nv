@@ -1,9 +1,6 @@
 // mbframe_tests.nv — the two envelopes: RTU's silence and CRC, and
 // TCP's length field and transaction identifier.
 //
-// RED ON PURPOSE: every assertion against a FUNCTION reaches
-// `not implemented: modbus-nv.<module>.<fn>`.
-//
 // THE VECTORS ARE THE SERIAL LINE AND TCP SPECIFICATIONS' OWN NUMBERS.
 // The 3.5-character silence and its fixed 1750 µs above 19200 baud are
 // § 2.5.1.1 of the serial line specification; the 11 bits per character
@@ -65,16 +62,16 @@ fn test_the_addresses_a_device_may_have() [io]
     test.assert_eq(mbrtu.MB_ADDR_MAX, 247)
     test.assert(mbrtu.address_is_valid(1))
     test.assert(mbrtu.address_is_valid(247))
-    test.assert(mbrtu.address_is_valid(0) == false)
-    test.assert(mbrtu.address_is_valid(248) == false)
-    test.assert(mbrtu.address_is_valid(255) == false)
+    test.assert(not mbrtu.address_is_valid(0))
+    test.assert(not mbrtu.address_is_valid(248))
+    test.assert(not mbrtu.address_is_valid(255))
 
 @test
 fn test_nobody_answers_a_broadcast() [io]
     test.case("the rule a client has to know before it sends one: waiting for a reply is waiting forever")
     test.assert_eq(mbrtu.MB_ADDR_BROADCAST, 0)
     test.assert(mbrtu.is_broadcast(0))
-    test.assert(mbrtu.expects_reply(0) == false)
+    test.assert(not mbrtu.expects_reply(0))
     test.assert(mbrtu.expects_reply(1))
 
     test.case("and every device acts on it, which is what the turnaround delay is for")
@@ -85,7 +82,7 @@ fn test_nobody_answers_a_broadcast() [io]
 @test
 fn test_a_device_answers_its_own_address_and_the_broadcast_and_nothing_else() [io]
     test.assert(mbrtu.addressed_to_us(1, 1))
-    test.assert(mbrtu.addressed_to_us(2, 1) == false)
+    test.assert(not mbrtu.addressed_to_us(2, 1))
 
 @test
 fn test_the_silence_is_three_and_a_half_characters_until_it_is_not() [io]
@@ -139,7 +136,7 @@ fn test_an_exception_frame_is_always_five_bytes() [io]
     test.assert(mbrtu.looks_like_exception(wire, 0, 5))
 
     let ok: [u8] = [0x01 as u8, 0x03 as u8, 0x02 as u8, 0x00 as u8, 0x00 as u8]
-    test.assert(mbrtu.looks_like_exception(ok, 0, 5) == false)
+    test.assert(not mbrtu.looks_like_exception(ok, 0, 5))
 
 @test
 fn test_the_address_and_crc_are_read_out_of_a_frame() [io]
@@ -148,7 +145,7 @@ fn test_the_address_and_crc_are_read_out_of_a_frame() [io]
     test.assert_eq(mbrtu.frame_address(wire, 0, 8), 1)
     test.assert_eq(mbrtu.frame_crc(wire, 0, 8), 0xC40B)
     test.assert(mbrtu.crc_ok(wire, 0, 8, 0xC40B))
-    test.assert(mbrtu.crc_ok(wire, 0, 8, 0x1234) == false)
+    test.assert(not mbrtu.crc_ok(wire, 0, 8, 0x1234))
     test.assert(refused(mbrtu.check_frame(wire, 0, 8, 0x1234)))
 
 @test
@@ -214,7 +211,7 @@ fn test_framing_over_tcp_is_counting_and_never_timing() [io]
 
     let partial: [u8] = [0x00 as u8, 0x01 as u8, 0x00 as u8]
     test.assert(mbtcp.bytes_needed(partial, 0, 3) > 0)
-    test.assert(mbtcp.frame_complete(partial, 0, 3) == false)
+    test.assert(not mbtcp.frame_complete(partial, 0, 3))
 
     let whole: [u8] = [0x00 as u8, 0x01 as u8, 0x00 as u8, 0x00 as u8,
                        0x00 as u8, 0x06 as u8, 0xFF as u8, 0x03 as u8,
@@ -227,8 +224,8 @@ fn test_a_reply_is_paired_by_transaction_and_by_unit() [io]
     test.case("only the first is obvious; a gateway may reuse identifiers across the devices behind it, so a client checking only the transaction accepts the wrong device's answer")
     let q = mbtcp.mbap(7, 1, 5)
     test.assert(mbtcp.mbap_answers(mbtcp.mbap(7, 1, 5), q))
-    test.assert(mbtcp.mbap_answers(mbtcp.mbap(8, 1, 5), q) == false)
-    test.assert(mbtcp.mbap_answers(mbtcp.mbap(7, 2, 5), q) == false)
+    test.assert(not mbtcp.mbap_answers(mbtcp.mbap(8, 1, 5), q))
+    test.assert(not mbtcp.mbap_answers(mbtcp.mbap(7, 2, 5), q))
 
 @test
 fn test_the_transaction_identifier_wraps() [io]
@@ -251,7 +248,7 @@ fn test_the_not_a_gateway_unit_cannot_be_forwarded_onto_a_serial_line() [io]
     test.case("0xFF onto RS-485 addresses a device in the reserved range that nothing will answer, so it is a configuration question rather than a frame to forward")
     let direct = mbtcp.mbap(1, mbtcp.MB_TCP_UNIT_NONE, 5)
     test.assert(refused(mbtcp.check_forward(direct)))
-    test.assert(refused(mbtcp.check_forward(mbtcp.mbap(1, 1, 5))) == false)
+    test.assert(not refused(mbtcp.check_forward(mbtcp.mbap(1, 1, 5))))
 
 // ── The CRC ──────────────────────────────────────────────────────────
 

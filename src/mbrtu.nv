@@ -1,8 +1,6 @@
 // mbrtu.nv — RTU framing: an address byte, a protocol data unit, a
 // CRC, and a silence.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE FRAME HAS NO DELIMITER AND THAT IS THE WHOLE DIFFICULTY.  Modbus
 // RTU puts nothing at the start or the end of a frame: what separates
 // two frames on an RS-485 line is 3.5 CHARACTER TIMES OF SILENCE, and
@@ -32,6 +30,7 @@
 // exist so that cannot be written the other way round by accident.
 
 use mbpdu
+use mberr
 
 // ── The frame ────────────────────────────────────────────────────────
 
@@ -67,26 +66,45 @@ pub const MB_ADDR_MAX = 247
 // fn main() [io]
 //     println("${mbrtu.frame_len(5)}")   // 8
 // ```
-pub fn frame_len(pdu_len: Int) -> Int []
-    todo("modbus-nv.mbrtu.frame_len")
+pub @tier(embedded)
+fn frame_len(pdu_len: Int) -> Int []
+    MB_RTU_OVERHEAD + pdu_len
 
 // How long the protocol data unit inside a frame of `frame_len` bytes
 // is.
-pub fn pdu_len(frame_len: Int) -> Int []
-    todo("modbus-nv.mbrtu.pdu_len")
+pub @tier(embedded)
+fn pdu_len(frame_len: Int) -> Int []
+    frame_len - MB_RTU_OVERHEAD
 
 // Where the protocol data unit begins inside a frame: 1.
-pub fn pdu_offset() -> Int []
-    todo("modbus-nv.mbrtu.pdu_offset")
+pub @tier(embedded)
+fn pdu_offset() -> Int []
+    // The address byte, and then the protocol data unit.
+    1
 
 // Where the CRC begins inside a frame of `frame_len` bytes.
-pub fn crc_offset(frame_len: Int) -> Int []
-    todo("modbus-nv.mbrtu.crc_offset")
+pub @tier(embedded)
+fn crc_offset(frame_len: Int) -> Int []
+    frame_len - 2
+
+// The byte at `i` of a buffer, or 0 when `i` is outside it.
+//
+// A frame off a line is input, and a length that ran past what arrived
+// is a thing that happens rather than a programming error: it is what a
+// receiver holding a truncated frame has.
+@tier(embedded)
+fn byte_at(buf: [u8], i: Int) -> Int
+    if i < 0 or i >= list.len(buf)
+        return 0
+    buf[i]
 
 // The unit address a frame is addressed to, or -1 when the bytes are
 // too short to say.
-pub fn frame_address(buf: [u8], off: Int, len: Int) -> Int []
-    todo("modbus-nv.mbrtu.frame_address")
+pub @tier(embedded)
+fn frame_address(buf: [u8], off: Int, len: Int) -> Int []
+    if len < 1
+        return 0 - 1
+    byte_at(buf, off)
 
 // Whether an address is one a device may be configured to.
 //
@@ -101,12 +119,14 @@ pub fn frame_address(buf: [u8], off: Int, len: Int) -> Int []
 //     println("${mbrtu.address_is_valid(247)}")   // true
 //     println("${mbrtu.address_is_valid(248)}")   // false
 // ```
-pub fn address_is_valid(address: Int) -> Bool []
-    todo("modbus-nv.mbrtu.address_is_valid")
+pub @tier(embedded)
+fn address_is_valid(address: Int) -> Bool []
+    address >= MB_ADDR_MIN and address <= MB_ADDR_MAX
 
 // Whether an address is the broadcast address.
-pub fn is_broadcast(address: Int) -> Bool []
-    todo("modbus-nv.mbrtu.is_broadcast")
+pub @tier(embedded)
+fn is_broadcast(address: Int) -> Bool []
+    address == MB_ADDR_BROADCAST
 
 // Whether a device at `address` should act on a frame addressed to
 // `to`.
@@ -114,15 +134,17 @@ pub fn is_broadcast(address: Int) -> Bool []
 // Its own address or the broadcast address, and nothing else.  A
 // device that answered a broadcast would collide with every other
 // device on the line doing the same.
-pub fn addressed_to_us(to: Int, address: Int) -> Bool []
-    todo("modbus-nv.mbrtu.addressed_to_us")
+pub @tier(embedded)
+fn addressed_to_us(to: Int, address: Int) -> Bool []
+    to == address or is_broadcast(to)
 
 // Whether a request to this address expects an answer at all.
 //
 // A broadcast does not, and a client that waited for one waits until
 // its timeout on every single write it broadcasts.
-pub fn expects_reply(address: Int) -> Bool []
-    todo("modbus-nv.mbrtu.expects_reply")
+pub @tier(embedded)
+fn expects_reply(address: Int) -> Bool []
+    not is_broadcast(address)
 
 // ── Building and reading a frame ─────────────────────────────────────
 
@@ -141,12 +163,39 @@ pub fn expects_reply(address: Int) -> Bool []
 //     let q = mbpdu.read_req(mbpdu.MB_FC_READ_HOLDING, 0, 2)
 //     println("${mbrtu.req_frame_byte(1, q, 0xC40B, 0)}")   // 1, the address
 // ```
-pub fn req_frame_byte(address: Int, q: MbReq, crc: Int, i: Int) -> Int []
-    todo("modbus-nv.mbrtu.req_frame_byte")
+pub @tier(embedded)
+fn req_frame_byte(address: Int, q: MbReq, crc: Int, i: Int) -> Int []
+    let pdu = mbpdu.req_len(q)
+    let total = frame_len(pdu)
+    // A byte outside the frame is the caller's data, which this record
+    // cannot carry, or past the end of the frame; neither is its to
+    // answer.
+    if i < 0 or i >= total
+        return 0
+    if i == 0
+        return address
+    if i < total - 2
+        return mbpdu.req_byte(q, i - 1)
+    // The last two bytes are the check value, and the LOW one goes
+    // first — the one place Modbus is little-endian.
+    if i == total - 2
+        return crc_low_byte(crc)
+    crc_high_byte(crc)
 
 // The `i`-th byte of an RTU frame carrying a response.
-pub fn rsp_frame_byte(address: Int, r: MbRsp, crc: Int, i: Int) -> Int []
-    todo("modbus-nv.mbrtu.rsp_frame_byte")
+pub @tier(embedded)
+fn rsp_frame_byte(address: Int, r: MbRsp, crc: Int, i: Int) -> Int []
+    let pdu = mbpdu.rsp_len(r)
+    let total = frame_len(pdu)
+    if i < 0 or i >= total
+        return 0
+    if i == 0
+        return address
+    if i < total - 2
+        return mbpdu.rsp_byte(r, i - 1)
+    if i == total - 2
+        return crc_low_byte(crc)
+    crc_high_byte(crc)
 
 // The low byte of a CRC, which goes out first.
 //
@@ -156,16 +205,24 @@ pub fn rsp_frame_byte(address: Int, r: MbRsp, crc: Int, i: Int) -> Int []
 // fn main() [io]
 //     println("${mbrtu.crc_low_byte(0xC40B)}")   // 11
 // ```
-pub fn crc_low_byte(crc: Int) -> Int []
-    todo("modbus-nv.mbrtu.crc_low_byte")
+pub @tier(embedded)
+fn crc_low_byte(crc: Int) -> Int []
+    crc & 0xFF
 
 // The high byte, which goes out second.
-pub fn crc_high_byte(crc: Int) -> Int []
-    todo("modbus-nv.mbrtu.crc_high_byte")
+pub @tier(embedded)
+fn crc_high_byte(crc: Int) -> Int []
+    (crc >>> 8) & 0xFF
 
 // The CRC carried at the end of a frame, read low byte first.
-pub fn frame_crc(buf: [u8], off: Int, len: Int) -> Int []
-    todo("modbus-nv.mbrtu.frame_crc")
+pub @tier(embedded)
+fn frame_crc(buf: [u8], off: Int, len: Int) -> Int []
+    // The two bytes before the end of the frame, read LOW FIRST: a
+    // caller that assembled them the other way round would compare a
+    // byte-swapped number against a correct one and never see a match.
+    let low = byte_at(buf, off + len - 2)
+    let high = byte_at(buf, off + len - 1)
+    high * 256 + low
 
 // Whether a frame's carried CRC matches the one the caller computed
 // over everything before it.
@@ -176,17 +233,39 @@ pub fn frame_crc(buf: [u8], off: Int, len: Int) -> Int []
 // fn main() [io]
 //     println("${mbrtu.crc_low_byte(0x1234)}")   // 52
 // ```
-pub fn crc_ok(buf: [u8], off: Int, len: Int, computed: Int) -> Bool []
-    todo("modbus-nv.mbrtu.crc_ok")
+pub @tier(embedded)
+fn crc_ok(buf: [u8], off: Int, len: Int, computed: Int) -> Bool []
+    frame_crc(buf, off, len) == computed
 
 // How many bytes of a frame the CRC covers: everything but the two
 // CRC bytes themselves.
-pub fn crc_covers(frame_len: Int) -> Int []
-    todo("modbus-nv.mbrtu.crc_covers")
+pub @tier(embedded)
+fn crc_covers(frame_len: Int) -> Int []
+    frame_len - 2
 
 // Why a frame cannot be acted on, or nothing.
-pub fn check_frame(buf: [u8], off: Int, len: Int, computed_crc: Int) -> ?MbError []
-    todo("modbus-nv.mbrtu.check_frame")
+pub @tier(rt)
+fn check_frame(buf: [u8], off: Int, len: Int, computed_crc: Int) -> ?MbError []
+    // The length first, because a frame that is longer than the
+    // protocol allows says nothing about what it holds.
+    if len > MB_RTU_MAX_FRAME
+        return Some(MbFrameTooLong(len))
+    // The shortest frame Modbus has is the fixed exception response:
+    // an address, a flagged function code, a reason and two check
+    // bytes.  Anything shorter is not a frame that lost bytes, it is
+    // not a frame.
+    if len < MB_RTU_EXCEPTION_FRAME_LEN
+        return Some(MbShortFrame(want: MB_RTU_EXCEPTION_FRAME_LEN, have: len))
+    // Then the check value, because a frame whose check failed holds
+    // bytes that may be anything at all — including an address that
+    // would be refused for the wrong reason.
+    let carried = frame_crc(buf, off, len)
+    if carried != computed_crc
+        return Some(MbBadCrc(want: computed_crc, have: carried))
+    let address = frame_address(buf, off, len)
+    if not address_is_valid(address) and not is_broadcast(address)
+        return Some(MbBadUnitAddress(address))
+    return None
 
 // ── How long a frame will be ─────────────────────────────────────────
 //
@@ -198,7 +277,7 @@ pub fn check_frame(buf: [u8], off: Int, len: Int, computed_crc: Int) -> ?MbError
 // How long a REQUEST frame for this function code will be, or -1 when
 // the length depends on a byte that has not arrived yet.
 //
-// A read request is always eight bytes; a multiple write is eight plus
+// A read request is always eight bytes; a multiple write is nine plus
 // its byte count, which is at offset 6 — so a receiver reads seven
 // bytes, learns the rest, and never has to time anything.  That is the
 // difference between a gateway that works at 115200 baud and one that
@@ -211,13 +290,44 @@ pub fn check_frame(buf: [u8], off: Int, len: Int, computed_crc: Int) -> ?MbError
 // fn main() [io]
 //     println("${mbrtu.expected_req_len(mbpdu.MB_FC_READ_HOLDING, 0)}")   // 8
 // ```
-pub fn expected_req_len(fc: Int, byte_count: Int) -> Int []
-    todo("modbus-nv.mbrtu.expected_req_len")
+pub @tier(embedded)
+fn expected_req_len(fc: Int, byte_count: Int) -> Int []
+    // A multiple write is the only request whose length is unknown
+    // until its own length byte has arrived: nine bytes of address,
+    // function code, range, quantity and that byte, plus the data, plus
+    // two of check value.
+    if fc == mbpdu.MB_FC_WRITE_MULTIPLE_COILS or fc == mbpdu.MB_FC_WRITE_MULTIPLE_HOLDING
+        return 9 + byte_count
+    // Function 23 names two ranges before its length byte, so its fixed
+    // part is thirteen bytes rather than nine.
+    if fc == mbpdu.MB_FC_READ_WRITE_MULTIPLE
+        return 13 + byte_count
+    // A code this package does not implement has no length to count,
+    // and -1 is how a receiver is told to fall back on timing.
+    if not mbpdu.is_supported(fc)
+        return 0 - 1
+    // Everything else is fixed: an address, five bytes of protocol data
+    // unit and two of check value, whatever quantity it carries.
+    8
 
 // How long a RESPONSE frame will be, given the function code and the
 // byte count at offset 2 where the function has one.
-pub fn expected_rsp_len(fc: Int, byte_count: Int) -> Int []
-    todo("modbus-nv.mbrtu.expected_rsp_len")
+pub @tier(embedded)
+fn expected_rsp_len(fc: Int, byte_count: Int) -> Int []
+    // An exception response is the one reply whose length is known from
+    // its function code alone: the flagged code and the reason, in five
+    // bytes, and no data at all.
+    if (fc & mbpdu.MB_EXCEPTION_FLAG) != 0
+        return MB_RTU_EXCEPTION_FRAME_LEN
+    if not mbpdu.is_supported(fc)
+        return 0 - 1
+    // A read answers with a byte count and then that many bytes: an
+    // address, the function code, the count, the data and two of check
+    // value.
+    if mbpdu.is_read_function(fc)
+        return 5 + byte_count
+    // A write answers with an echo and no data, so it is always eight.
+    8
 
 // How many bytes a receiver must have before it can work out the rest
 // of the frame's length, for this function code.
@@ -225,8 +335,18 @@ pub fn expected_rsp_len(fc: Int, byte_count: Int) -> Int []
 // Two for a read response — the function code and the byte count — and
 // seven for a multiple write request.  The number a receive state
 // machine is written around.
-pub fn header_bytes_needed(fc: Int) -> Int []
-    todo("modbus-nv.mbrtu.header_bytes_needed")
+pub @tier(embedded)
+fn header_bytes_needed(fc: Int) -> Int []
+    // A multiple write's length byte sits after the range and the
+    // quantity, seven bytes into the frame.
+    if fc == mbpdu.MB_FC_WRITE_MULTIPLE_COILS or fc == mbpdu.MB_FC_WRITE_MULTIPLE_HOLDING
+        return 7
+    // Function 23's sits after two complete ranges, ten bytes in.
+    if fc == mbpdu.MB_FC_READ_WRITE_MULTIPLE
+        return 10
+    // Everything else is decidable from the function code, which is the
+    // second byte: the address comes first.
+    2
 
 // How long an exception response frame always is: 5.
 //
@@ -238,8 +358,13 @@ pub const MB_RTU_EXCEPTION_FRAME_LEN = 5
 // Whether the byte at the function code position marks an exception
 // response, which is how a receiver knows the frame is five bytes
 // before it has counted them.
-pub fn looks_like_exception(buf: [u8], off: Int, len: Int) -> Bool []
-    todo("modbus-nv.mbrtu.looks_like_exception")
+pub @tier(embedded)
+fn looks_like_exception(buf: [u8], off: Int, len: Int) -> Bool []
+    // Two bytes is enough: the address, and the function code with its
+    // high bit, which is where an exception lives.
+    if len < 2
+        return false
+    (byte_at(buf, off + 1) & mbpdu.MB_EXCEPTION_FLAG) != 0
 
 // ── The silence, as a number the caller times ────────────────────────
 
@@ -281,8 +406,18 @@ pub const MB_FIXED_SILENCE_US = 1750
 //     println("${mbrtu.silence_us(9600)}")     // 4010
 //     println("${mbrtu.silence_us(115200)}")   // 1750
 // ```
-pub fn silence_us(baud: Int) -> Int []
-    todo("modbus-nv.mbrtu.silence_us")
+pub @tier(embedded)
+fn silence_us(baud: Int) -> Int []
+    // A baud rate is a divisor and zero is not a line: a caller that
+    // has not configured one gets 0 rather than a trap.
+    if baud <= 0
+        return 0
+    if baud >= MB_FIXED_SILENCE_BAUD
+        return MB_FIXED_SILENCE_US
+    // Three and a half character times of eleven bits each, in
+    // microseconds.  The numerator carries the half as a whole number,
+    // which is seven characters over two.
+    7 * MB_BITS_PER_CHAR * 1000000 / (2 * baud)
 
 // The inter-CHARACTER timeout at this baud rate, in microseconds: 1.5
 // character times, fixed at 750 µs at and above 19200 baud.
@@ -293,12 +428,25 @@ pub fn silence_us(baud: Int) -> Int []
 // inter-frame silence means the frame is over.  An implementation with
 // only one of the two timers either accepts frames with holes in them
 // or splits good ones.
-pub fn char_timeout_us(baud: Int) -> Int []
-    todo("modbus-nv.mbrtu.char_timeout_us")
+pub @tier(embedded)
+fn char_timeout_us(baud: Int) -> Int []
+    if baud <= 0
+        return 0
+    // The specification's fixed figure at and above 19200 baud, as 1750
+    // microseconds is the inter-frame one.  It has no named constant
+    // beside them because this is the only place it appears.
+    if baud >= MB_FIXED_SILENCE_BAUD
+        return 750
+    // One and a half character times, the half carried the same way as
+    // the silence's.
+    3 * MB_BITS_PER_CHAR * 1000000 / (2 * baud)
 
 // How long one character takes at this baud rate, in microseconds.
-pub fn char_time_us(baud: Int) -> Int []
-    todo("modbus-nv.mbrtu.char_time_us")
+pub @tier(embedded)
+fn char_time_us(baud: Int) -> Int []
+    if baud <= 0
+        return 0
+    MB_BITS_PER_CHAR * 1000000 / baud
 
 // How long a frame of `frame_len` bytes takes to transmit, in
 // microseconds.
@@ -314,8 +462,14 @@ pub fn char_time_us(baud: Int) -> Int []
 // fn main() [io]
 //     println("${mbrtu.transmit_us(8, 9600)}")   // 9166
 // ```
-pub fn transmit_us(frame_len: Int, baud: Int) -> Int []
-    todo("modbus-nv.mbrtu.transmit_us")
+pub @tier(embedded)
+fn transmit_us(frame_len: Int, baud: Int) -> Int []
+    if baud <= 0
+        return 0
+    // Every character of the frame at the character time, with the
+    // multiplication before the division so that one rounded character
+    // is not then multiplied by the frame's length.
+    frame_len * MB_BITS_PER_CHAR * 1000000 / baud
 
 // How long a client should wait for a reply to a request of
 // `req_len` bytes that will be answered with `rsp_len`, at this baud
@@ -326,8 +480,12 @@ pub fn transmit_us(frame_len: Int, baud: Int) -> Int []
 // response's transmission, and the two silences.  A timeout chosen
 // without it is either so short that long reads always fail or so long
 // that a dead device stalls a poll loop.
-pub fn reply_timeout_us(req_len: Int, rsp_len: Int, baud: Int, device_ms: Int) -> Int []
-    todo("modbus-nv.mbrtu.reply_timeout_us")
+pub @tier(embedded)
+fn reply_timeout_us(req_len: Int, rsp_len: Int, baud: Int, device_ms: Int) -> Int []
+    // Four terms and no fudge: the request goes out, the device thinks
+    // for as long as the caller says it does, the answer comes back,
+    // and two silences separate this exchange from the next.
+    transmit_us(req_len, baud) + device_ms * 1000 + transmit_us(rsp_len, baud) + 2 * silence_us(baud)
 
 // How long a client must wait after a BROADCAST before sending
 // anything else, in microseconds.
@@ -337,5 +495,10 @@ pub fn reply_timeout_us(req_len: Int, rsp_len: Int, baud: Int, device_ms: Int) -
 // that window reaches a device that is busy.  The turnaround delay is
 // the only thing that separates them, and a client without one gets
 // intermittent exception 6 from whichever device was slowest.
-pub fn turnaround_us(baud: Int) -> Int []
-    todo("modbus-nv.mbrtu.turnaround_us")
+pub @tier(embedded)
+fn turnaround_us(baud: Int) -> Int []
+    // The specification's broadcast rule: no device answers, every
+    // device on the line acts, and the master waits a turnaround delay
+    // it puts at 100 to 200 ms.  The low end of that range, plus the
+    // silence that ends the frame the devices are acting on.
+    silence_us(baud) + 100000

@@ -1,7 +1,5 @@
 // mbcrc.nv — the one line that reaches crc-nv.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A WHOLE MODULE FOR FIVE FUNCTIONS, for a reason about where a
 // dependency is NAMED rather than about what it does.  Every other
 // module in this package takes a CRC as an `Int` the caller supplies,
@@ -27,6 +25,8 @@
 // apart is why a caller cannot accidentally checksum the bytes in the
 // order it is about to send them.
 
+use crc
+
 // The published check value of CRC-16/MODBUS over the nine bytes
 // `123456789`: 0x4b37.
 //
@@ -47,7 +47,10 @@ pub const MB_CRC16_CHECK = 0x4B37
 //     // 19255, which is 0x4b37 — the published check value
 // ```
 pub fn crc16(data: Bytes) -> Int []
-    todo("modbus-nv.mbcrc.crc16")
+    // Held in a name rather than answered straight off the constructor,
+    // because a method read off a temporary's field leaks.
+    let algo = crc.crc16_modbus()
+    algo.checksum(data)
 
 // The state a fresh CRC starts from: 0xffff.
 //
@@ -56,7 +59,8 @@ pub fn crc16(data: Bytes) -> Int []
 // exists for symmetry with every other CRC rather than because it does
 // something.
 pub fn crc16_start() -> Int []
-    todo("modbus-nv.mbcrc.crc16_start")
+    let algo = crc.crc16_modbus()
+    algo.start()
 
 // One byte folded into a running state.
 //
@@ -64,11 +68,13 @@ pub fn crc16_start() -> Int []
 // and a frame's CRC is known the moment its last byte lands, with no
 // buffer anywhere.
 pub fn crc16_step(state: Int, byte: Int) -> Int []
-    todo("modbus-nv.mbcrc.crc16_step")
+    let algo = crc.crc16_modbus()
+    algo.step(state, byte)
 
 // A run of bytes folded into a running state.
 pub fn crc16_update(state: Int, data: Bytes) -> Int []
-    todo("modbus-nv.mbcrc.crc16_update")
+    let algo = crc.crc16_modbus()
+    algo.update(state, data)
 
 // The check value a running state has reached.
 //
@@ -77,4 +83,5 @@ pub fn crc16_update(state: Int, data: Bytes) -> Int []
 // from another CRC writes the same four calls here, and so that the
 // two never diverge if a future variant needs one.
 pub fn crc16_finish(state: Int) -> Int []
-    todo("modbus-nv.mbcrc.crc16_finish")
+    let algo = crc.crc16_modbus()
+    algo.finish(state)

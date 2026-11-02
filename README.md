@@ -11,11 +11,6 @@ putting it on a wire. This package brings both to novo-lang, on the client
 side and the server side. It is built on
 [crc-nv](https://novo-lang.org/packages/crc-nv).
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared with
-its full signature, but every body is a `todo()` that panics when called. The
-package is published so its design can be reviewed and depended on before it
-is implemented. Version 0.1.0 will be the first working release.
-
 ## What Modbus is
 
 A **client** sends a request and a **server** answers it. The request is a
@@ -74,7 +69,8 @@ novo pkg add modbus-nv
 
 ## Example
 
-This example compiles; every call in it panics until 0.1.0.
+This example compiles and runs. `192.0.2.1` is TEST-NET-1, so nothing
+answers and the connect fails in the retryable way the example is about.
 
 ```novo
 use std.bytes
@@ -107,10 +103,10 @@ fn main() [io, net, time]
                         println("${bytes.len(data)} bytes of registers")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test` fails
-on purpose: every test reaches a `not implemented: modbus-nv.<module>.<fn>`
-panic. The tests are the specification the implementation will have to
-satisfy.
+Build and test with `novo pkg build` and `novo test`. The four suites and
+the edge suite compile and pass; they were written as the specification the
+implementation had to satisfy, and the implementation was measured against
+them rather than the other way round.
 
 ## What the package contains
 
@@ -186,18 +182,21 @@ is not included".
 10. **Take the checksum as a number the caller supplies.** Every module
     except `mbcrc` does, so a gateway whose part has a checksum peripheral
     passes its hardware's answer in.
-11. **`MbClient` carries its six options as separate fields.** A `@value`
-    struct may not be a field of a boxed struct (E2015), and `MbOptions` is
-    unboxed so that the retry arithmetic a poll loop runs every turn costs
-    nothing. `mbclient.client_options` assembles one on demand.
+11. **`MbClient` carries its six options as separate fields.** The struct
+    is a connection and the options are a policy, so they are kept apart,
+    and `client_options` assembles the policy on demand for the retry
+    arithmetic a poll loop runs every turn.
 
 ## Running on a microcontroller
 
-The package states that its modules run on a device with no heap allocator,
-and the compiler checks that claim on every build. Six of the seven modules
-declare no effects and are inside it. The consumer that decided this is a
-gateway: a device with a serial port on one side and a radio on the other,
-decoding a request in a serial interrupt on a part with 64 KiB of memory.
+The package states that its modules run on a device, and the compiler checks
+that claim on every build: every function under `src/` carries a tier. The
+arithmetic is `@tier(embedded)`, which is where a gateway's serial interrupt
+runs; a function that builds an error value or a sentence is `@tier(rt)`,
+because an `MbError` variant with a payload and an interpolated `Str` are
+heap cells. The consumer that decided this is a gateway: a device with a
+serial port on one side and a radio on the other, decoding a request in a
+serial interrupt on a part with 64 KiB of memory.
 
 `tests/embedded_probe.nv` is that claim as a program that either builds or
 does not. It covers `mbpdu`, `mbrtu` and `mbtcp`.
@@ -207,8 +206,8 @@ novo build --target=nrf52-qemu tests/embedded_probe.nv
 ```
 
 The command produces a Cortex-M4 executable, `embedded_probe.elf`. The probe
-builds and is not run, because every function it calls is a `todo()` that
-would panic on the first line.
+is built and not run: what it claims is that these modules link and compile
+for the part.
 
 `mbclient` is outside the claim. It opens a socket and reads a clock, and one
 host-only function anywhere in a compilation unit is an undefined symbol at
@@ -217,10 +216,10 @@ names it in `host_modules`, so a device build leaves it out. `mbcrc` is
 outside the probe as well, which is why every other module takes a checksum
 as a number.
 
-The registry measures the tiers per module, and its page for this package
-shows the split: the embedded and rt tiers list `mbcrc`, `mberr`, `mbmap`,
-`mbpdu`, `mbrtu` and `mbtcp`, and `mbclient` is absent from them. The system,
-wasm and app tiers cover all seven.
+The registry measures the tiers per module, and the publish gate reports the
+split: `mbcrc`, `mberr`, `mbmap`, `mbpdu`, `mbrtu` and `mbtcp` all check
+clean at `embedded`, `rt`, `system` and `wasm`; `mbclient` is the one module
+outside those four, because it opens a socket and reads a clock.
 
 ## What is not included
 
@@ -261,11 +260,12 @@ wasm and app tiers cover all seven.
 ## Tests
 
 ```bash
-novo test                             # 100 tests
-novo test tests/mbpdu_tests.nv        # 26: the function codes, the limits, the exceptions
-novo test tests/mbframe_tests.nv      # 29: the RTU frame, the MBAP header, the timings
-novo test tests/mbserver_tests.nv     # 27: the address map, the range check, the packing
-novo test tests/mbclient_tests.nv     # 18: the retry arithmetic and the poll schedule
+novo test                                    # 137 tests
+novo test tests/mbpdu_tests.nv               # 26: the function codes, the limits, the exceptions
+novo test tests/mbframe_tests.nv             # 29: the RTU frame, the MBAP header, the timings
+novo test tests/mbserver_tests.nv            # 27: the address map, the range check, the packing
+novo test tests/mbclient_tests.nv            # 18: the retry arithmetic and the poll schedule
+novo test tests/modbus_edge_tests.nv         # 37: the arms the four above do not reach
 ```
 
 The numbers — the quantity limits, the exception codes, the 3.5-character
@@ -274,28 +274,15 @@ specifications rather than choices. The client and server shapes follow
 [tokio-modbus](https://github.com/slowtec/tokio-modbus) and
 [pymodbus](https://github.com/pymodbus-dev/pymodbus).
 
-No test opens a socket or reads a clock. Every frame is a value the test
-writes out and every timing is an argument.
+The suites take no device and no network beyond the loopback interface. A
+frame is a value a test writes out and a timing is an argument; three tests in
+`tests/modbus_edge_tests.nv` open a socket on `127.0.0.1`, because a receive
+that hands bytes back is the one arm a recorded transport cannot reach.
 
-The tests compile today and fail at run, each on the
-`not implemented: modbus-nv.<module>.<fn>` panic that is its body. That is
-the expected state of an interface release. They turn green one at a time as
-bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| Every `MB_*` constant in `mbpdu`, `mbrtu`, `mbtcp`, `mbmap`, `mbcrc` | yes (they are constants) |
-| `mbpdu.MbReq`, `.MbRsp`, `mbtcp.MbMbap`, `mbmap.MbRegMap`, `mberr.MbError`, `mbclient.MbOptions`, `.MbClient` | declared |
-| `mbmap.MbHandler[e]`, `mbclient.MbTransport[e]` | declared |
-| `mbpdu`: the constructors, the accessors, the limits and the decoders | no |
-| `mbrtu`: the frame, the checksum placement, the lengths and the timings | no |
-| `mbtcp`: the header, the framing, the pairing and the gateway conversion | no |
-| `mbmap`: the map, the range check, `serve`, `response_for` and the packing | no |
-| `mbcrc.crc16`, `.crc16_start`, `.crc16_step`, `.crc16_update`, `.crc16_finish` | no |
-| `mberr.describe`, `.is_retryable`, `.is_local` | no |
-| `mbclient`: the connection, the nine requests, the retries and the schedule | no |
+The four suites named after the modules are the specification: they were
+written first and the implementation was measured against them. The fifth
+covers what they leave out — the arms a scripted transport cannot reach, the
+tables read at the end of their range, and the classification of every fault.
 
 ## Licence
 

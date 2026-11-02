@@ -1,8 +1,6 @@
 // mbpdu.nv — the protocol data unit, and the limits a conforming
 // server enforces.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `MbReq` AND `MbRsp` ARE THE LOAD-BEARING INTERFACE, and the thing
 // that makes them so is that **an exception is a field on the
 // response, not an error**.
@@ -23,10 +21,11 @@
 // question, and `MbError` — `mberr`'s type — is for the transport and
 // nothing else.
 //
-// ONE REQUEST TYPE FOR NINE FUNCTION CODES.  A `@value` struct cannot
-// be an enum payload (E2015), so "a decoded request" cannot be an enum
-// of nine variants each carrying its own record.  What it can be is
-// one record whose fields mean different things per code — and that
+// ONE REQUEST TYPE FOR NINE FUNCTION CODES.  "A decoded request" is
+// not an enum of nine variants each carrying its own record: a
+// `@value` struct stored in a boxed slot is copied into a cell, and a
+// request is decoded on a path that allocates nothing.  What it can be
+// is one record whose fields mean different things per code — and that
 // turned out better than what it replaced, because a gateway forwards
 // a request it does not need to understand, and a server's dispatch is
 // one `match` on an `Int` rather than nine.
@@ -38,6 +37,9 @@
 // exception 3 from a conforming server and silence from a bad one.
 // `max_count` is that table, and `check_req` is what stops a request
 // leaving a client that the device was always going to refuse.
+
+use std.list
+use mberr
 
 // ── The function codes ───────────────────────────────────────────────
 
@@ -124,6 +126,54 @@ pub const MB_MAX_RW_WRITE_REGS = 121
 // a Modbus TCP frame is 253 bytes of payload and not 65535.
 pub const MB_MAX_PDU_LEN = 253
 
+// ── The arithmetic the tables and the wire share ─────────────────────
+
+// The high byte of a sixteen-bit wire field.
+@tier(embedded)
+fn high_byte(value: Int) -> Int
+    (value >>> 8) & 0xFF
+
+// The low byte of a sixteen-bit wire field.
+//
+// Both are named rather than written out where they are used, because
+// the shift binds looser than `&` and a one-line form reads backwards.
+@tier(embedded)
+fn low_byte(value: Int) -> Int
+    value & 0xFF
+
+// Bits packed eight to a byte and rounded up.
+//
+// Which is how a coil read counts its data, in the request's quantity
+// and in the response's byte count both.
+@tier(embedded)
+fn bits_to_bytes(count: Int) -> Int
+    (count + 7) / 8
+
+// The highest address a sixteen-bit wire field carries.
+//
+// Spelled here rather than reached for from `mbmap`, which names the
+// same number: the map is built on this module, so the arrow cannot
+// point back at it.
+@tier(embedded)
+fn address_ceiling() -> Int
+    65535
+
+// The byte at `i` of a buffer, or 0 when `i` is outside it.
+//
+// A decoded frame's length is INPUT.  Reading past what arrived has to
+// be a value rather than a trap, because a frame cut short by a
+// timeout is exactly what a receiver sees.
+@tier(embedded)
+fn byte_at(buf: [u8], i: Int) -> Int
+    if i < 0 or i >= list.len(buf)
+        return 0
+    buf[i]
+
+// Sixteen bits, big-endian, from the two bytes at `i`.
+@tier(embedded)
+fn u16(buf: [u8], i: Int) -> Int
+    byte_at(buf, i) * 256 + byte_at(buf, i + 1)
+
 // The most units a function code may ask for, or -1 for a code with
 // no quantity.
 //
@@ -139,8 +189,19 @@ pub const MB_MAX_PDU_LEN = 253
 //     println("${mbpdu.max_count(mbpdu.MB_FC_READ_HOLDING)}")   // 125
 //     println("${mbpdu.max_count(mbpdu.MB_FC_READ_COILS)}")     // 2000
 // ```
-pub fn max_count(fc: Int) -> Int []
-    todo("modbus-nv.mbpdu.max_count")
+pub @tier(embedded)
+fn max_count(fc: Int) -> Int []
+    match fc
+        MB_FC_READ_COILS             => MB_MAX_READ_COILS
+        MB_FC_READ_DISCRETE_INPUTS   => MB_MAX_READ_COILS
+        MB_FC_READ_HOLDING           => MB_MAX_READ_REGS
+        MB_FC_READ_INPUT             => MB_MAX_READ_REGS
+        MB_FC_WRITE_MULTIPLE_COILS   => MB_MAX_WRITE_COILS
+        MB_FC_WRITE_MULTIPLE_HOLDING => MB_MAX_WRITE_REGS
+        MB_FC_READ_WRITE_MULTIPLE    => MB_MAX_RW_READ_REGS
+        // Including the four codes that carry no quantity at all, and
+        // every code this package does not implement.
+        _                            => 0 - 1
 
 // The most units function 23 may WRITE, which is not the same as what
 // it may read.
@@ -149,8 +210,13 @@ pub fn max_count(fc: Int) -> Int []
 // request carries the write data and they are different packets with
 // the same 253-byte ceiling.  Its own function because one `max_count`
 // cannot answer two numbers.
-pub fn max_write_count(fc: Int) -> Int []
-    todo("modbus-nv.mbpdu.max_write_count")
+pub @tier(embedded)
+fn max_write_count(fc: Int) -> Int []
+    match fc
+        MB_FC_READ_WRITE_MULTIPLE    => MB_MAX_RW_WRITE_REGS
+        MB_FC_WRITE_MULTIPLE_COILS   => MB_MAX_WRITE_COILS
+        MB_FC_WRITE_MULTIPLE_HOLDING => MB_MAX_WRITE_REGS
+        _                            => 0 - 1
 
 // Whether a function code addresses bits rather than sixteen-bit
 // words.
@@ -159,20 +225,51 @@ pub fn max_write_count(fc: Int) -> Int []
 // computed: bits are packed eight to a byte and words take two each,
 // and a client that read a coil response as registers gets plausible
 // numbers that are wrong.
-pub fn is_bit_function(fc: Int) -> Bool []
-    todo("modbus-nv.mbpdu.is_bit_function")
+pub @tier(embedded)
+fn is_bit_function(fc: Int) -> Bool []
+    match fc
+        MB_FC_READ_COILS           => true
+        MB_FC_READ_DISCRETE_INPUTS => true
+        MB_FC_WRITE_SINGLE_COIL    => true
+        MB_FC_WRITE_MULTIPLE_COILS => true
+        _                          => false
 
 // Whether a function code writes.
-pub fn is_write_function(fc: Int) -> Bool []
-    todo("modbus-nv.mbpdu.is_write_function")
+pub @tier(embedded)
+fn is_write_function(fc: Int) -> Bool []
+    match fc
+        MB_FC_WRITE_SINGLE_COIL      => true
+        MB_FC_WRITE_SINGLE_HOLDING   => true
+        MB_FC_WRITE_MULTIPLE_COILS   => true
+        MB_FC_WRITE_MULTIPLE_HOLDING => true
+        MB_FC_READ_WRITE_MULTIPLE    => true
+        _                            => false
 
 // Whether a function code reads.
-pub fn is_read_function(fc: Int) -> Bool []
-    todo("modbus-nv.mbpdu.is_read_function")
+pub @tier(embedded)
+fn is_read_function(fc: Int) -> Bool []
+    match fc
+        MB_FC_READ_COILS           => true
+        MB_FC_READ_DISCRETE_INPUTS => true
+        MB_FC_READ_HOLDING         => true
+        MB_FC_READ_INPUT           => true
+        MB_FC_READ_WRITE_MULTIPLE  => true
+        _                          => false
 
 // Whether this package implements the function code at all.
-pub fn is_supported(fc: Int) -> Bool []
-    todo("modbus-nv.mbpdu.is_supported")
+pub @tier(embedded)
+fn is_supported(fc: Int) -> Bool []
+    match fc
+        MB_FC_READ_COILS             => true
+        MB_FC_READ_DISCRETE_INPUTS   => true
+        MB_FC_READ_HOLDING           => true
+        MB_FC_READ_INPUT             => true
+        MB_FC_WRITE_SINGLE_COIL      => true
+        MB_FC_WRITE_SINGLE_HOLDING   => true
+        MB_FC_WRITE_MULTIPLE_COILS   => true
+        MB_FC_WRITE_MULTIPLE_HOLDING => true
+        MB_FC_READ_WRITE_MULTIPLE    => true
+        _                            => false
 
 // ── The request ──────────────────────────────────────────────────────
 
@@ -186,10 +283,10 @@ pub fn is_supported(fc: Int) -> Bool []
 //   23             `start` and `count` to read, `write_start` and
 //                  `write_count` to write
 //
-// One record rather than nine, because a `@value` struct cannot be an
-// enum payload (E2015) — and because a gateway forwards a request it
-// does not need to understand, and a server's dispatch is one `match`
-// on an `Int` rather than nine.
+// One record rather than nine, because a `@value` struct stored in an
+// enum payload is copied into a cell — and because a gateway forwards
+// a request it does not need to understand, and a server's dispatch is
+// one `match` on an `Int` rather than nine.
 pub @value
 struct MbReq
     // The function code.
@@ -216,21 +313,30 @@ struct MbReq
 //     let r = mbpdu.read_req(mbpdu.MB_FC_READ_HOLDING, 0, 10)
 //     println("${mbpdu.req_count(r)}")   // 10
 // ```
-pub fn read_req(fc: Int, start: Int, count: Int) -> MbReq []
-    todo("modbus-nv.mbpdu.read_req")
+pub @tier(embedded)
+fn read_req(fc: Int, start: Int, count: Int) -> MbReq []
+    MbReq { fc: fc, start: start, count: count, value: 0,
+            write_start: 0, write_count: 0 }
 
 // A single-write request: function 5 or 6.
 //
 // For a coil the value is 0xFF00 for on and 0x0000 for off, and
 // NOTHING ELSE — a device that receives 0x0001 for "on" is required to
 // refuse it.  `coil_on` and `coil_off` are the two constants.
-pub fn write_single_req(fc: Int, address: Int, value: Int) -> MbReq []
-    todo("modbus-nv.mbpdu.write_single_req")
+pub @tier(embedded)
+fn write_single_req(fc: Int, address: Int, value: Int) -> MbReq []
+    // `count` stays zero: the field means a quantity for a function
+    // that carries several, and this one carries a value instead.
+    // `req_last` knows, and answers the address itself.
+    MbReq { fc: fc, start: address, count: 0, value: value,
+            write_start: 0, write_count: 0 }
 
 // A multiple-write request: function 15 or 16.  The data is the
 // caller's.
-pub fn write_multiple_req(fc: Int, start: Int, count: Int) -> MbReq []
-    todo("modbus-nv.mbpdu.write_multiple_req")
+pub @tier(embedded)
+fn write_multiple_req(fc: Int, start: Int, count: Int) -> MbReq []
+    MbReq { fc: fc, start: start, count: count, value: 0,
+            write_start: 0, write_count: 0 }
 
 // A function 23 request: read one range and write another in one
 // transaction.
@@ -239,33 +345,80 @@ pub fn write_multiple_req(fc: Int, start: Int, count: Int) -> MbReq []
 // the one thing about this function that has to be agreed: a client
 // that expected the written values back reads what was there before,
 // and both behaviours look correct from one side.
-pub fn read_write_req(read_start: Int, read_count: Int, write_start: Int,
-                      write_count: Int) -> MbReq []
-    todo("modbus-nv.mbpdu.read_write_req")
+pub @tier(embedded)
+fn read_write_req(read_start: Int, read_count: Int, write_start: Int, write_count: Int) -> MbReq []
+    MbReq { fc: MB_FC_READ_WRITE_MULTIPLE, start: read_start,
+            count: read_count, value: 0, write_start: write_start,
+            write_count: write_count }
 
 // The function code.
-pub fn req_fc(r: MbReq) -> Int []
-    todo("modbus-nv.mbpdu.req_fc")
+pub @tier(embedded)
+fn req_fc(r: MbReq) -> Int []
+    r.fc
 
 // The first address.
-pub fn req_start(r: MbReq) -> Int []
-    todo("modbus-nv.mbpdu.req_start")
+pub @tier(embedded)
+fn req_start(r: MbReq) -> Int []
+    r.start
 
 // The quantity.
-pub fn req_count(r: MbReq) -> Int []
-    todo("modbus-nv.mbpdu.req_count")
+pub @tier(embedded)
+fn req_count(r: MbReq) -> Int []
+    r.count
 
 // The single value, for functions 5 and 6.
-pub fn req_value(r: MbReq) -> Int []
-    todo("modbus-nv.mbpdu.req_value")
+pub @tier(embedded)
+fn req_value(r: MbReq) -> Int []
+    r.value
 
 // Function 23's write address.
-pub fn req_write_start(r: MbReq) -> Int []
-    todo("modbus-nv.mbpdu.req_write_start")
+pub @tier(embedded)
+fn req_write_start(r: MbReq) -> Int []
+    r.write_start
 
 // Function 23's write quantity.
-pub fn req_write_count(r: MbReq) -> Int []
-    todo("modbus-nv.mbpdu.req_write_count")
+pub @tier(embedded)
+fn req_write_count(r: MbReq) -> Int []
+    r.write_count
+
+// How many data bytes a multiple write carries after its header.
+//
+// Zero for every other code, whose whole protocol data unit is its
+// header.  Function 23 writes registers, so its tail follows the WRITE
+// quantity and not the read one, and a client that swapped the two
+// would send a frame the server reads as something else.
+@tier(embedded)
+fn req_data_len(r: MbReq) -> Int
+    if r.fc == MB_FC_WRITE_MULTIPLE_COILS
+        return bits_to_bytes(r.count)
+    if r.fc == MB_FC_WRITE_MULTIPLE_HOLDING
+        return r.count * 2
+    if r.fc == MB_FC_READ_WRITE_MULTIPLE
+        return r.write_count * 2
+    0
+
+// Whether a code's response echoes the request's address back.
+//
+// Functions 5, 6, 15 and 16 answer with the address and then the value
+// or the quantity the request carried.  Function 23 answers with read
+// data instead, so it is not one of them, which is the case a check
+// written as "a write" alone would get wrong.
+@tier(embedded)
+fn echoes_address(fc: Int) -> Bool
+    if not is_write_function(fc)
+        return false
+    not is_read_function(fc)
+
+// The all-zero request a malformed frame decodes to.
+//
+// A decode that cannot trust its input answers a value rather than a
+// `Result`, so that the path it decodes on allocates nothing, and
+// function code 0 is what makes it recognisable: no conforming server
+// acts on one.
+@tier(embedded)
+fn zero_req() -> MbReq
+    MbReq { fc: 0, start: 0, count: 0, value: 0,
+            write_start: 0, write_count: 0 }
 
 // The last address the request touches.
 //
@@ -280,13 +433,22 @@ pub fn req_write_count(r: MbReq) -> Int []
 // fn main() [io]
 //     println("${mbpdu.req_last(mbpdu.read_req(3, 0, 10))}")   // 9
 // ```
-pub fn req_last(r: MbReq) -> Int []
-    todo("modbus-nv.mbpdu.req_last")
+pub @tier(embedded)
+fn req_last(r: MbReq) -> Int []
+    // A single write carries a value where a read carries a quantity,
+    // so the record holds no quantity for it and the range it touches
+    // is the one address it names.
+    if r.fc == MB_FC_WRITE_SINGLE_COIL or r.fc == MB_FC_WRITE_SINGLE_HOLDING
+        return r.start
+    r.start + r.count - 1
 
 // How many bytes this request occupies as a protocol data unit,
 // function code included and framing excluded.
-pub fn req_len(r: MbReq) -> Int []
-    todo("modbus-nv.mbpdu.req_len")
+pub @tier(embedded)
+fn req_len(r: MbReq) -> Int []
+    if not is_supported(r.fc)
+        return 0
+    req_header_len(r) + req_data_len(r)
 
 // The `i`-th wire byte of a request, BIG-ENDIAN throughout.
 //
@@ -304,20 +466,107 @@ pub fn req_len(r: MbReq) -> Int []
 //     let r = mbpdu.read_req(mbpdu.MB_FC_READ_HOLDING, 1, 2)
 //     println("${mbpdu.req_byte(r, 1)}")   // 0, the address's high byte
 // ```
-pub fn req_byte(r: MbReq, i: Int) -> Int []
-    todo("modbus-nv.mbpdu.req_byte")
+pub @tier(embedded)
+fn req_byte(r: MbReq, i: Int) -> Int []
+    // A byte outside the header is either the caller's data or past the
+    // end of the frame, and neither is this record's to answer.
+    if i < 0 or not is_supported(r.fc)
+        return 0
+    if i == 0
+        return r.fc
+    // Function 23 is the one code laid out differently: two complete
+    // ranges, the read first, and then the length of the write data.
+    if r.fc == MB_FC_READ_WRITE_MULTIPLE
+        if i == 1
+            return high_byte(r.start)
+        if i == 2
+            return low_byte(r.start)
+        if i == 3
+            return high_byte(r.count)
+        if i == 4
+            return low_byte(r.count)
+        if i == 5
+            return high_byte(r.write_start)
+        if i == 6
+            return low_byte(r.write_start)
+        if i == 7
+            return high_byte(r.write_count)
+        if i == 8
+            return low_byte(r.write_count)
+        if i == 9
+            return req_data_len(r)
+        return 0
+    if i == 1
+        return high_byte(r.start)
+    if i == 2
+        return low_byte(r.start)
+    // A single write carries its value where the other codes carry a
+    // quantity.
+    if r.fc == MB_FC_WRITE_SINGLE_COIL or r.fc == MB_FC_WRITE_SINGLE_HOLDING
+        if i == 3
+            return high_byte(r.value)
+        if i == 4
+            return low_byte(r.value)
+        return 0
+    if i == 3
+        return high_byte(r.count)
+    if i == 4
+        return low_byte(r.count)
+    // A multiple write ends its header with the length of the data the
+    // caller appends after it, and no other code has a byte there.
+    if i == 5
+        return req_data_len(r)
+    0
 
 // Where a multiple write's data begins inside its protocol data unit.
-pub fn req_header_len(r: MbReq) -> Int []
-    todo("modbus-nv.mbpdu.req_header_len")
+pub @tier(embedded)
+fn req_header_len(r: MbReq) -> Int []
+    if not is_supported(r.fc)
+        return 0
+    // Function 23's header is two ranges and a length; a multiple write
+    // ends at its length byte; everything else is a single range or a
+    // single address and a value, which both come to five.
+    if r.fc == MB_FC_READ_WRITE_MULTIPLE
+        return 10
+    if r.fc == MB_FC_WRITE_MULTIPLE_COILS or r.fc == MB_FC_WRITE_MULTIPLE_HOLDING
+        return 6
+    5
 
 // Decode a request from the bytes at `off`.
 //
-// Answers a zeroed request on malformed input, because a `@value`
-// struct cannot be a `Result` payload (E2015); `check_req` is the
-// refusal beside it.
-pub fn req_decode(buf: [u8], off: Int, len: Int) -> MbReq []
-    todo("modbus-nv.mbpdu.req_decode")
+// Answers a zeroed request on malformed input, so that a decode
+// allocates nothing; `check_req` is the refusal beside it.
+pub @tier(embedded)
+fn req_decode(buf: [u8], off: Int, len: Int) -> MbReq []
+    if len < 1
+        return zero_req()
+    let fc = byte_at(buf, off)
+    // The code is kept even when nothing after it can be read, because
+    // exception 1 is the answer to an unknown one and a server needs
+    // the number to build that response.
+    if not is_supported(fc)
+        return MbReq { fc: fc, start: 0, count: 0, value: 0,
+                       write_start: 0, write_count: 0 }
+    if fc == MB_FC_READ_WRITE_MULTIPLE
+        if len < 10
+            return zero_req()
+        return MbReq { fc: fc, start: u16(buf, off + 1), count: u16(buf, off + 3),
+                       value: 0, write_start: u16(buf, off + 5),
+                       write_count: u16(buf, off + 7) }
+    if fc == MB_FC_WRITE_MULTIPLE_COILS or fc == MB_FC_WRITE_MULTIPLE_HOLDING
+        if len < 6
+            return zero_req()
+        return MbReq { fc: fc, start: u16(buf, off + 1), count: u16(buf, off + 3),
+                       value: 0, write_start: 0, write_count: 0 }
+    if len < 5
+        return zero_req()
+    if fc == MB_FC_WRITE_SINGLE_COIL or fc == MB_FC_WRITE_SINGLE_HOLDING
+        return MbReq { fc: fc, start: u16(buf, off + 1), count: 0,
+                       value: u16(buf, off + 3), write_start: 0, write_count: 0 }
+    // The multiple write's data-length byte is not decoded: the data is
+    // the caller's and its length follows from the quantity.
+    MbReq { fc: fc, start: u16(buf, off + 1), count: u16(buf, off + 3),
+            value: 0, write_start: 0, write_count: 0 }
 
 // Why a request would be refused, or nothing.
 //
@@ -332,8 +581,37 @@ pub fn req_decode(buf: [u8], off: Int, len: Int) -> MbReq []
 // fn main() [io]
 //     println("${mbpdu.req_count(mbpdu.read_req(3, 0, 126))}")   // 126, past the limit
 // ```
-pub fn check_req(r: MbReq) -> ?MbError []
-    todo("modbus-nv.mbpdu.check_req")
+pub @tier(rt)
+fn check_req(r: MbReq) -> ?MbError []
+    if not is_supported(r.fc)
+        return Some(MbUnsupportedFunction(r.fc))
+    // A single coil write carries one of exactly two values, and a
+    // device is required to refuse anything else.
+    if r.fc == MB_FC_WRITE_SINGLE_COIL and not coil_value_ok(r.value)
+        return Some(MbBadCoilValue(r.value))
+    if r.start < 0 or r.start > address_ceiling()
+        return Some(MbAddressTooLarge(r.start))
+    // The range and not just its first address, which is the check a
+    // server gets wrong once and then sees exception 2 on the last
+    // address of a range it does hold.
+    if req_last(r) > address_ceiling()
+        return Some(MbAddressTooLarge(req_last(r)))
+    if r.fc == MB_FC_READ_WRITE_MULTIPLE
+        if r.write_start < 0 or r.write_start > address_ceiling()
+            return Some(MbAddressTooLarge(r.write_start))
+        if r.write_start + r.write_count - 1 > address_ceiling()
+            return Some(MbAddressTooLarge(r.write_start + r.write_count - 1))
+    // A code with no quantity answers -1, and there is nothing to check
+    // against it: the value is the thing that could be wrong.
+    let limit = max_count(r.fc)
+    if limit >= 0
+        if r.count < 1 or r.count > limit
+            return Some(MbCountTooLarge(r.fc, r.count, limit))
+    if r.fc == MB_FC_READ_WRITE_MULTIPLE
+        let write_limit = max_write_count(r.fc)
+        if r.write_count < 1 or r.write_count > write_limit
+            return Some(MbCountTooLarge(r.fc, r.write_count, write_limit))
+    None
 
 // The exception code a conforming server would answer this request
 // with, or 0 when it would not refuse it on the request's own terms.
@@ -343,8 +621,19 @@ pub fn check_req(r: MbReq) -> ?MbError []
 // this is for a SERVER deciding what to reply.  A server that sent
 // nothing where an exception was due leaves a client timing out, which
 // is the failure that looks like a broken cable.
-pub fn exception_for(r: MbReq) -> Int []
-    todo("modbus-nv.mbpdu.exception_for")
+pub @tier(rt)
+fn exception_for(r: MbReq) -> Int []
+    // Derived from `check_req` rather than repeating its arithmetic:
+    // two copies of one limits table would drift apart, and the request
+    // a client refuses to send has to be the request a server refuses
+    // to serve.  A bad address is its own code; a quantity outside its
+    // function's range and a value the device will not take are both
+    // the data-value code.
+    match check_req(r)
+        None                           => 0
+        Some(MbUnsupportedFunction(_)) => MB_EX_ILLEGAL_FUNCTION
+        Some(MbAddressTooLarge(_))     => MB_EX_ILLEGAL_DATA_ADDRESS
+        Some(_)                        => MB_EX_ILLEGAL_DATA_VALUE
 
 // ── Coil values ──────────────────────────────────────────────────────
 
@@ -357,12 +646,14 @@ pub const MB_COIL_OFF = 0x0000
 //
 // And nothing else is legal: a device that receives 0x0001 is required
 // to refuse it, which is a rule that surprises everybody exactly once.
-pub fn coil_is_on(value: Int) -> Bool []
-    todo("modbus-nv.mbpdu.coil_is_on")
+pub @tier(embedded)
+fn coil_is_on(value: Int) -> Bool []
+    value == MB_COIL_ON
 
 // Whether a value is one of the two a single-coil write may carry.
-pub fn coil_value_ok(value: Int) -> Bool []
-    todo("modbus-nv.mbpdu.coil_value_ok")
+pub @tier(embedded)
+fn coil_value_ok(value: Int) -> Bool []
+    value == MB_COIL_ON or value == MB_COIL_OFF
 
 // ── The response ─────────────────────────────────────────────────────
 
@@ -385,8 +676,9 @@ struct MbRsp
     value: Int
 
 // A read response header.  The data bytes are the caller's.
-pub fn read_rsp(fc: Int, byte_count: Int) -> MbRsp []
-    todo("modbus-nv.mbpdu.read_rsp")
+pub @tier(embedded)
+fn read_rsp(fc: Int, byte_count: Int) -> MbRsp []
+    MbRsp { fc: fc, exception: 0, byte_count: byte_count, start: 0, value: 0 }
 
 // A write response, which echoes the address and the value or quantity
 // the request carried.
@@ -394,8 +686,9 @@ pub fn read_rsp(fc: Int, byte_count: Int) -> MbRsp []
 // An echo rather than an acknowledgement, and that is useful: a client
 // that compares them catches a gateway that rewrote an address, which
 // is otherwise silent.
-pub fn write_rsp(fc: Int, start: Int, value: Int) -> MbRsp []
-    todo("modbus-nv.mbpdu.write_rsp")
+pub @tier(embedded)
+fn write_rsp(fc: Int, start: Int, value: Int) -> MbRsp []
+    MbRsp { fc: fc, exception: 0, byte_count: 0, start: start, value: value }
 
 // An exception response.
 //
@@ -407,16 +700,19 @@ pub fn write_rsp(fc: Int, start: Int, value: Int) -> MbRsp []
 //                                 mbpdu.MB_EX_ILLEGAL_DATA_ADDRESS)
 //     println("${mbpdu.rsp_is_exception(r)}")   // true
 // ```
-pub fn exception_rsp(fc: Int, exception: Int) -> MbRsp []
-    todo("modbus-nv.mbpdu.exception_rsp")
+pub @tier(embedded)
+fn exception_rsp(fc: Int, exception: Int) -> MbRsp []
+    MbRsp { fc: fc, exception: exception, byte_count: 0, start: 0, value: 0 }
 
 // The function code, exception flag stripped.
-pub fn rsp_fc(r: MbRsp) -> Int []
-    todo("modbus-nv.mbpdu.rsp_fc")
+pub @tier(embedded)
+fn rsp_fc(r: MbRsp) -> Int []
+    r.fc
 
 // The exception code, or 0.
-pub fn rsp_exception(r: MbRsp) -> Int []
-    todo("modbus-nv.mbpdu.rsp_exception")
+pub @tier(embedded)
+fn rsp_exception(r: MbRsp) -> Int []
+    r.exception
 
 // Whether the server answered and refused.
 //
@@ -425,37 +721,113 @@ pub fn rsp_exception(r: MbRsp) -> Int []
 // retries is retrying something that will never succeed, and a gateway
 // that cannot forward it invents a timeout its own client then
 // retries.
-pub fn rsp_is_exception(r: MbRsp) -> Bool []
-    todo("modbus-nv.mbpdu.rsp_is_exception")
+pub @tier(embedded)
+fn rsp_is_exception(r: MbRsp) -> Bool []
+    r.exception != 0
 
 // How many data bytes follow a read response.
-pub fn rsp_byte_count(r: MbRsp) -> Int []
-    todo("modbus-nv.mbpdu.rsp_byte_count")
+pub @tier(embedded)
+fn rsp_byte_count(r: MbRsp) -> Int []
+    r.byte_count
 
 // The echoed address, for a write response.
-pub fn rsp_start(r: MbRsp) -> Int []
-    todo("modbus-nv.mbpdu.rsp_start")
+pub @tier(embedded)
+fn rsp_start(r: MbRsp) -> Int []
+    r.start
 
 // The echoed value or quantity.
-pub fn rsp_value(r: MbRsp) -> Int []
-    todo("modbus-nv.mbpdu.rsp_value")
+pub @tier(embedded)
+fn rsp_value(r: MbRsp) -> Int []
+    r.value
 
 // How many bytes this response occupies as a protocol data unit.
-pub fn rsp_len(r: MbRsp) -> Int []
-    todo("modbus-nv.mbpdu.rsp_len")
+pub @tier(embedded)
+fn rsp_len(r: MbRsp) -> Int []
+    // An exception is two bytes whatever the code: the flagged function
+    // code and the reason, with no room for data even on a read.
+    if r.exception != 0
+        return 2
+    if is_read_function(r.fc)
+        return 2 + r.byte_count
+    5
 
 // The `i`-th wire byte of a response, big-endian, the read data
 // excluded.
-pub fn rsp_byte(r: MbRsp, i: Int) -> Int []
-    todo("modbus-nv.mbpdu.rsp_byte")
+pub @tier(embedded)
+fn rsp_byte(r: MbRsp, i: Int) -> Int []
+    if i < 0
+        return 0
+    if r.exception != 0
+        // The high bit is where an exception lives on the wire, and it
+        // is set here rather than stored so that `rsp_fc` can stay the
+        // plain code a dispatch compares against.
+        if i == 0
+            return r.fc | MB_EXCEPTION_FLAG
+        if i == 1
+            return r.exception
+        return 0
+    if i == 0
+        return r.fc
+    if is_read_function(r.fc)
+        if i == 1
+            return r.byte_count
+        return 0
+    if i == 1
+        return high_byte(r.start)
+    if i == 2
+        return low_byte(r.start)
+    if i == 3
+        return high_byte(r.value)
+    if i == 4
+        return low_byte(r.value)
+    0
 
 // Where a read response's data begins inside its protocol data unit.
-pub fn rsp_header_len(r: MbRsp) -> Int []
-    todo("modbus-nv.mbpdu.rsp_header_len")
+pub @tier(embedded)
+fn rsp_header_len(r: MbRsp) -> Int []
+    // An error response is all header: the byte count is 0 by
+    // construction, so there is no data after it, and answering 2 here
+    // as well keeps one answer for "where the data would start".
+    if r.exception != 0 or is_read_function(r.fc)
+        return 2
+    5
+
+// The all-zero response a malformed frame decodes to.
+//
+// Zero is not a function code any server answers with, and it is not
+// an exception either, so a caller that checks what it decoded finds
+// out rather than believing the first frame that arrived cut short.
+@tier(embedded)
+fn zero_rsp() -> MbRsp
+    MbRsp { fc: 0, exception: 0, byte_count: 0, start: 0, value: 0 }
 
 // Decode a response from the bytes at `off`.
-pub fn rsp_decode(buf: [u8], off: Int, len: Int) -> MbRsp []
-    todo("modbus-nv.mbpdu.rsp_decode")
+pub @tier(embedded)
+fn rsp_decode(buf: [u8], off: Int, len: Int) -> MbRsp []
+    if len < 1
+        return zero_rsp()
+    let raw = byte_at(buf, off)
+    // The high bit is the whole of how an exception is recognised: a
+    // client that dispatched on the raw code would look for a function
+    // that does not exist.
+    if (raw & MB_EXCEPTION_FLAG) != 0
+        if len < 2
+            return zero_rsp()
+        return MbRsp { fc: raw & 0x7F, exception: byte_at(buf, off + 1),
+                       byte_count: 0, start: 0, value: 0 }
+    if not is_supported(raw)
+        return MbRsp { fc: raw, exception: 0, byte_count: 0, start: 0, value: 0 }
+    if is_read_function(raw)
+        if len < 2
+            return zero_rsp()
+        return MbRsp { fc: raw, exception: 0, byte_count: byte_at(buf, off + 1),
+                       start: 0, value: 0 }
+    // A write response echoes two sixteen-bit fields and carries no
+    // data, so five bytes is the whole of it.
+    if len < 5
+        return zero_rsp()
+    MbRsp { fc: raw, exception: 0, byte_count: 0, start: u16(buf, off + 1),
+            value: u16(buf, off + 3) }
 
 // Whether this response answers that request.
 //
@@ -464,16 +836,39 @@ pub fn rsp_decode(buf: [u8], off: Int, len: Int) -> MbRsp []
 // code IS a match — it is an answer, and a client that treated it as a
 // mismatch would report a protocol fault where the server was being
 // perfectly clear.
-pub fn rsp_matches(r: MbRsp, q: MbReq) -> Bool []
-    todo("modbus-nv.mbpdu.rsp_matches")
+pub @tier(embedded)
+fn rsp_matches(r: MbRsp, q: MbReq) -> Bool []
+    if r.fc != q.fc
+        return false
+    // An exception response carries no echo to compare, and it IS an
+    // answer to this request, so the code alone decides it.
+    if r.exception != 0
+        return true
+    if echoes_address(q.fc)
+        return r.start == q.start
+    true
 
 // Why a response cannot be believed, or nothing.
 //
 // A byte count that does not follow from the request, a function code
 // that answers a different one — the transport faults, which is what
 // `MbError` is for.  An EXCEPTION is not one of them.
-pub fn check_rsp(r: MbRsp, q: MbReq) -> ?MbError []
-    todo("modbus-nv.mbpdu.check_rsp")
+pub @tier(rt)
+fn check_rsp(r: MbRsp, q: MbReq) -> ?MbError []
+    if r.fc != q.fc
+        return Some(MbWrongFunction(want: q.fc, found: r.fc))
+    // An exception is a well-formed answer, so there is nothing here to
+    // refuse: the server said no and said why.
+    if r.exception != 0
+        return None
+    // A read's data length follows from the quantity asked for, and a
+    // device answering a different function's data would otherwise read
+    // as a plausible set of numbers.
+    if is_read_function(q.fc)
+        let want = expected_byte_count(q)
+        if r.byte_count != want
+            return Some(MbByteCountMismatch(want: want, found: r.byte_count))
+    None
 
 // How many data bytes a response to this request should carry.
 //
@@ -489,19 +884,49 @@ pub fn check_rsp(r: MbRsp, q: MbReq) -> ?MbError []
 //     println("${mbpdu.expected_byte_count(mbpdu.read_req(1, 0, 9))}")   // 2
 //     println("${mbpdu.expected_byte_count(mbpdu.read_req(3, 0, 9))}")   // 18
 // ```
-pub fn expected_byte_count(q: MbReq) -> Int []
-    todo("modbus-nv.mbpdu.expected_byte_count")
+pub @tier(embedded)
+fn expected_byte_count(q: MbReq) -> Int []
+    // A write answers with an echo and carries no data, so a request
+    // that writes has no byte count to check here: the echo is what
+    // `rsp_matches` compares.
+    if not is_read_function(q.fc)
+        return 0
+    if is_bit_function(q.fc)
+        return bits_to_bytes(q.count)
+    q.count * 2
 
 // An exception code in words.
 //
 // The specification's own sentences, so a device that answers 2 and a
 // log that reports it agree.
-pub fn exception_name(exception: Int) -> Str []
-    todo("modbus-nv.mbpdu.exception_name")
+pub @tier(embedded)
+fn exception_name(exception: Int) -> Str []
+    match exception
+        MB_EX_ILLEGAL_FUNCTION     => "illegal function"
+        MB_EX_ILLEGAL_DATA_ADDRESS => "illegal data address"
+        MB_EX_ILLEGAL_DATA_VALUE   => "illegal data value"
+        MB_EX_SERVER_FAILURE       => "server device failure"
+        MB_EX_ACKNOWLEDGE          => "acknowledge"
+        MB_EX_SERVER_BUSY          => "server device busy"
+        MB_EX_MEMORY_PARITY        => "memory parity error"
+        MB_EX_GATEWAY_PATH         => "gateway path unavailable"
+        MB_EX_GATEWAY_TARGET       => "gateway target device failed to respond"
+        _                          => "not an exception code"
 
 // A function code in words.
-pub fn function_name(fc: Int) -> Str []
-    todo("modbus-nv.mbpdu.function_name")
+pub @tier(embedded)
+fn function_name(fc: Int) -> Str []
+    match fc
+        MB_FC_READ_COILS             => "read coils"
+        MB_FC_READ_DISCRETE_INPUTS   => "read discrete inputs"
+        MB_FC_READ_HOLDING           => "read holding registers"
+        MB_FC_READ_INPUT             => "read input registers"
+        MB_FC_WRITE_SINGLE_COIL      => "write single coil"
+        MB_FC_WRITE_SINGLE_HOLDING   => "write single register"
+        MB_FC_WRITE_MULTIPLE_COILS   => "write multiple coils"
+        MB_FC_WRITE_MULTIPLE_HOLDING => "write multiple registers"
+        MB_FC_READ_WRITE_MULTIPLE    => "read and write multiple registers"
+        _                            => "not a function code this package implements"
 
 // Whether an exception code means "wait and ask again" rather than
 // "this will never work".
@@ -518,5 +943,11 @@ pub fn function_name(fc: Int) -> Str []
 // fn main() [io]
 //     println("${mbpdu.exception_is_transient(mbpdu.MB_EX_SERVER_BUSY)}")   // true
 // ```
-pub fn exception_is_transient(exception: Int) -> Bool []
-    todo("modbus-nv.mbpdu.exception_is_transient")
+pub @tier(embedded)
+fn exception_is_transient(exception: Int) -> Bool []
+    match exception
+        // The device is working on the request or is loaded, and both
+        // say ask again rather than ask differently.
+        MB_EX_ACKNOWLEDGE => true
+        MB_EX_SERVER_BUSY => true
+        _                 => false

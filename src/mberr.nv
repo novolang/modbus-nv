@@ -1,7 +1,5 @@
 // mberr.nv — the TRANSPORT faults, and nothing else.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE VARIANT THAT IS NOT HERE IS THE POINT OF THE TYPE.  There is no
 // `MbException` in this enum, and there will not be one.  A Modbus
 // exception is a SUCCESSFUL EXCHANGE: the server received the request,
@@ -74,6 +72,35 @@ pub enum MbError
     // SERVER-side counterpart of what a client sees as exception 2.
     MbNotInMap(start: Int, count: Int)
 
+// The sentence a value of this type stands for, shared by the `Error`
+// impl a `Result` needs and the free function beside it.
+//
+// The interpolation concatenates, which allocates a heap string, so
+// this function and the two that reach it are `@tier(rt)`.  A firmware
+// that wants an error's classification without its sentence uses the
+// two predicates below, which allocate nothing.
+@tier(rt)
+fn sentence(e: MbError) -> Str
+    let v = match e
+        MbTimedOut(ms)                    => "nobody answered within ${ms} ms"
+        MbBadCrc(want, have)              => "the check value should be ${want} and what arrived is ${have}"
+        MbShortFrame(want, have)          => "a frame of ${want} bytes arrived as ${have}"
+        MbFrameTooLong(len)               => "a frame of ${len} bytes is longer than the protocol allows"
+        MbWrongFunction(want, found)      => "the reply carries function code ${found} where ${want} answers the request"
+        MbByteCountMismatch(want, found)  => "the reply carries ${found} data bytes where the request implies ${want}"
+        MbWrongTransaction(want, found)   => "the reply carries transaction ${found} where ${want} was asked"
+        MbWrongUnit(want, found)          => "the reply comes from unit ${found} where ${want} was asked"
+        MbNotModbus(protocol)             => "the protocol identifier is ${protocol} where Modbus is 0"
+        MbCountTooLarge(fc, count, limit) => "function ${fc} takes at most ${limit} units and this request asks for ${count}"
+        MbAddressTooLarge(address)        => "address ${address} is not one the wire can carry, which runs from 0 to 65535"
+        MbUnsupportedFunction(fc)         => "function code ${fc} is not one this package implements"
+        MbBadCoilValue(value)             => "a single-coil write carries 0xff00 or 0x0000 and this one carries ${value}"
+        MbBadUnitAddress(address)         => "unit address ${address} is outside 1 to 247"
+        MbBroadcastHasNoReply             => "a broadcast reaches every device on the line and none of them answers"
+        MbTransportFailed(detail)         => "the transport failed: ${detail}"
+        MbNotInMap(start, count)          => "the map does not cover ${count} units from ${start}"
+    return v
+
 // The one-line report: what went wrong on the way, and the numbers
 // that decided it.
 //
@@ -87,8 +114,9 @@ pub enum MbError
 //     println(mberr.describe(MbBroadcastHasNoReply))
 // ```
 impl Error for MbError
+    @tier(rt)
     fn message(self) -> Str
-        todo("modbus-nv.mberr.MbError.message")
+        sentence(self)
 
 // The same sentence as `message`, as a free function, for a caller
 // that has an error value rather than a `Result` to call `.message()`
@@ -100,8 +128,9 @@ impl Error for MbError
 // fn main() [io]
 //     println(mberr.describe(MbTimedOut(1000)))
 // ```
-pub fn describe(e: MbError) -> Str []
-    todo("modbus-nv.mberr.describe")
+pub @tier(rt)
+fn describe(e: MbError) -> Str []
+    sentence(e)
 
 // Whether sending the same request again could work.
 //
@@ -116,8 +145,28 @@ pub fn describe(e: MbError) -> Str []
 // fn main() [io]
 //     println("${mberr.is_retryable(MbTimedOut(1000))}")   // true
 // ```
-pub fn is_retryable(e: MbError) -> Bool []
-    todo("modbus-nv.mberr.is_retryable")
+pub @tier(embedded)
+fn is_retryable(e: MbError) -> Bool []
+    match e
+        // What the line did to a request that was well formed.
+        MbTimedOut(_)             => true
+        MbBadCrc(_, _)            => true
+        MbShortFrame(_, _)        => true
+        MbFrameTooLong(_)         => true
+        MbWrongFunction(_, _)     => true
+        MbByteCountMismatch(_, _) => true
+        MbWrongTransaction(_, _)  => true
+        MbWrongUnit(_, _)         => true
+        MbNotModbus(_)            => true
+        MbTransportFailed(_)      => true
+        // What was wrong with the request or the answer itself.
+        MbCountTooLarge(_, _, _)  => false
+        MbAddressTooLarge(_)      => false
+        MbUnsupportedFunction(_)  => false
+        MbBadCoilValue(_)         => false
+        MbBadUnitAddress(_)       => false
+        MbBroadcastHasNoReply     => false
+        MbNotInMap(_, _)          => false
 
 // Whether the fault was found BEFORE the request went on the wire.
 //
@@ -126,5 +175,26 @@ pub fn is_retryable(e: MbError) -> Bool []
 // went out and was not answered is a line or a device problem.  Mixing
 // them in one counter makes a bad cable and a bad address look the
 // same.
-pub fn is_local(e: MbError) -> Bool []
-    todo("modbus-nv.mberr.is_local")
+pub @tier(embedded)
+fn is_local(e: MbError) -> Bool []
+    match e
+        // Refused here, before a byte went out: a programming mistake
+        // rather than a line or a device problem.
+        MbCountTooLarge(_, _, _)  => true
+        MbAddressTooLarge(_)      => true
+        MbUnsupportedFunction(_)  => true
+        MbBadCoilValue(_)         => true
+        MbBadUnitAddress(_)       => true
+        MbBroadcastHasNoReply     => true
+        MbNotInMap(_, _)          => true
+        // The request went out and something came back, or did not.
+        MbTimedOut(_)             => false
+        MbBadCrc(_, _)            => false
+        MbShortFrame(_, _)        => false
+        MbFrameTooLong(_)         => false
+        MbWrongFunction(_, _)     => false
+        MbByteCountMismatch(_, _) => false
+        MbWrongTransaction(_, _)  => false
+        MbWrongUnit(_, _)         => false
+        MbNotModbus(_)            => false
+        MbTransportFailed(_)      => false

@@ -1,8 +1,6 @@
 // mbmap.nv — the server side: four address spaces as a value, and one
 // trait for what is behind them.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A MODBUS SERVER IS AN ADDRESS MAP AND A HANDLER, and separating them
 // is what lets one gateway serve an RS-485 line and a TCP socket from
 // the same configuration.  `MbRegMap` is which ranges exist — four
@@ -38,6 +36,7 @@
 // named place to do it rather than a `- 1` somewhere in its own code.
 
 use mbpdu
+use mberr
 
 // ── The four spaces ──────────────────────────────────────────────────
 
@@ -63,8 +62,24 @@ pub const MB_MAX_ADDRESS = 65535
 // fn main() [io]
 //     println("${mbmap.space_of(mbpdu.MB_FC_READ_INPUT)}")   // 3
 // ```
-pub fn space_of(fc: Int) -> Int []
-    todo("modbus-nv.mbmap.space_of")
+pub @tier(embedded)
+fn space_of(fc: Int) -> Int []
+    // Coils first, because the three codes that address them are the
+    // ones a reader checks against the table one at a time.
+    if fc == mbpdu.MB_FC_READ_COILS or fc == mbpdu.MB_FC_WRITE_SINGLE_COIL or fc == mbpdu.MB_FC_WRITE_MULTIPLE_COILS
+        return MB_SPACE_COIL
+    if fc == mbpdu.MB_FC_READ_DISCRETE_INPUTS
+        return MB_SPACE_DISCRETE
+    // Function 23 reads holding registers, and its write half is in
+    // the same space — which is why it is here and not asked twice.
+    if fc == mbpdu.MB_FC_READ_HOLDING or fc == mbpdu.MB_FC_WRITE_SINGLE_HOLDING or fc == mbpdu.MB_FC_WRITE_MULTIPLE_HOLDING or fc == mbpdu.MB_FC_READ_WRITE_MULTIPLE
+        return MB_SPACE_HOLDING
+    if fc == mbpdu.MB_FC_READ_INPUT
+        return MB_SPACE_INPUT
+    // A function code this package does not implement addresses no
+    // space at all, and -1 is what the rest of this module reads as
+    // "none": every space's count is 0 and no range is covered.
+    0 - 1
 
 // Which space a function code's WRITE half addresses, for function
 // 23.
@@ -72,16 +87,34 @@ pub fn space_of(fc: Int) -> Int []
 // Its own function because 23 reads holding registers and writes
 // holding registers at a different address, so one answer cannot serve
 // both halves.
-pub fn write_space_of(fc: Int) -> Int []
-    todo("modbus-nv.mbmap.write_space_of")
+pub @tier(embedded)
+fn write_space_of(fc: Int) -> Int []
+    // Function 23 is the one whose two halves are in the same space:
+    // it writes holding registers, at a different address from the
+    // ones it reads.
+    if fc == mbpdu.MB_FC_READ_WRITE_MULTIPLE
+        return MB_SPACE_HOLDING
+    space_of(fc)
 
 // A space in words.
-pub fn space_name(space: Int) -> Str []
-    todo("modbus-nv.mbmap.space_name")
+pub @tier(embedded)
+fn space_name(space: Int) -> Str []
+    // The words a device's manual and a log line both use, so that a
+    // server's exception 1 and a client's configuration screen name
+    // the same thing.
+    match space
+        MB_SPACE_COIL     => "coils"
+        MB_SPACE_DISCRETE => "discrete inputs"
+        MB_SPACE_HOLDING  => "holding registers"
+        MB_SPACE_INPUT    => "input registers"
+        _                 => "no space"
 
 // Whether a space holds bits rather than words.
-pub fn space_is_bits(space: Int) -> Bool []
-    todo("modbus-nv.mbmap.space_is_bits")
+pub @tier(embedded)
+fn space_is_bits(space: Int) -> Bool []
+    // Two of the four hold single bits, and which two is what decides
+    // whether a response counts bytes or packs them.
+    space == MB_SPACE_COIL or space == MB_SPACE_DISCRETE
 
 // Whether a space may be written.
 //
@@ -89,8 +122,12 @@ pub fn space_is_bits(space: Int) -> Bool []
 // device chooses: there is no function code that writes them.  A
 // server that accepted a write to one has accepted a request nothing
 // could have sent.
-pub fn space_is_writable(space: Int) -> Bool []
-    todo("modbus-nv.mbmap.space_is_writable")
+pub @tier(embedded)
+fn space_is_writable(space: Int) -> Bool []
+    // A bit that can be written and a word that can be, which is the
+    // other half of the table: 5 and 15 write coils, 6, 16 and 23
+    // write holding registers, and nothing writes the other two.
+    space == MB_SPACE_COIL or space == MB_SPACE_HOLDING
 
 // ── The map ──────────────────────────────────────────────────────────
 
@@ -129,10 +166,15 @@ struct MbRegMap
 //     let m = mbmap.reg_map(0, 8, 0, 16, 0, 64, 0, 32)
 //     println("${mbmap.space_count(m, mbmap.MB_SPACE_HOLDING)}")   // 64
 // ```
-pub fn reg_map(coil_base: Int, coil_count: Int, discrete_base: Int, discrete_count: Int,
-               holding_base: Int, holding_count: Int, input_base: Int,
-               input_count: Int) -> MbRegMap []
-    todo("modbus-nv.mbmap.reg_map")
+pub @tier(embedded)
+fn reg_map(coil_base: Int, coil_count: Int, discrete_base: Int, discrete_count: Int,
+           holding_base: Int, holding_count: Int, input_base: Int, input_count: Int) -> MbRegMap []
+    // Eight integers in the order the spaces are numbered, so the
+    // struct's fields and the four `MB_SPACE_` constants line up.
+    MbRegMap { coil_base: coil_base, coil_count: coil_count,
+               discrete_base: discrete_base, discrete_count: discrete_count,
+               holding_base: holding_base, holding_count: holding_count,
+               input_base: input_base, input_count: input_count }
 
 // A map with only holding registers, which is what most devices
 // actually are.
@@ -143,36 +185,88 @@ pub fn reg_map(coil_base: Int, coil_count: Int, discrete_base: Int, discrete_cou
 // fn main() [io]
 //     println("${mbmap.space_count(mbmap.holding_only(0, 64), mbmap.MB_SPACE_COIL)}")
 // ```
-pub fn holding_only(base: Int, count: Int) -> MbRegMap []
-    todo("modbus-nv.mbmap.holding_only")
+pub @tier(embedded)
+fn holding_only(base: Int, count: Int) -> MbRegMap []
+    // Holding registers and three empty spaces, which is what most
+    // devices are and what every test in this package's suite starts
+    // from.
+    reg_map(0, 0, 0, 0, base, count, 0, 0)
 
 // A map with nothing in it, which refuses everything.
 //
 // The safe default: a server built from this answers exception 2 to
 // every request, rather than handing back whatever a handler has
 // lying around for an address nobody ever configured.
-pub fn empty_map() -> MbRegMap []
-    todo("modbus-nv.mbmap.empty_map")
+pub @tier(embedded)
+fn empty_map() -> MbRegMap []
+    // Every count zero, so every space's last address is -1 and no
+    // request is covered: the refusal is the arithmetic rather than a
+    // case anyone has to remember to write.
+    reg_map(0, 0, 0, 0, 0, 0, 0, 0)
 
 // The first address of a space.
-pub fn space_base(m: MbRegMap, space: Int) -> Int []
-    todo("modbus-nv.mbmap.space_base")
+pub @tier(embedded)
+fn space_base(m: MbRegMap, space: Int) -> Int []
+    // A space this package does not name has a base of 0 and a count
+    // of 0, so it exists nowhere and the two answers agree.
+    match space
+        MB_SPACE_COIL     => m.coil_base
+        MB_SPACE_DISCRETE => m.discrete_base
+        MB_SPACE_HOLDING  => m.holding_base
+        MB_SPACE_INPUT    => m.input_base
+        _                 => 0
 
 // How many addresses a space has, or 0 when it does not exist here.
-pub fn space_count(m: MbRegMap, space: Int) -> Int []
-    todo("modbus-nv.mbmap.space_count")
+pub @tier(embedded)
+fn space_count(m: MbRegMap, space: Int) -> Int []
+    // The count is what says whether a space exists, so the four
+    // fields are also the answer to `space_exists` and the arithmetic
+    // `space_last` runs on.
+    match space
+        MB_SPACE_COIL     => m.coil_count
+        MB_SPACE_DISCRETE => m.discrete_count
+        MB_SPACE_HOLDING  => m.holding_count
+        MB_SPACE_INPUT    => m.input_count
+        _                 => 0
 
 // The last address of a space, or -1 when it does not exist.
-pub fn space_last(m: MbRegMap, space: Int) -> Int []
-    todo("modbus-nv.mbmap.space_last")
+pub @tier(embedded)
+fn space_last(m: MbRegMap, space: Int) -> Int []
+    // Base plus count minus one, and -1 when there is no count: a
+    // space of 40 and 25 ends at 64, and one of 0 ends nowhere.
+    let n = space_count(m, space)
+    if n <= 0
+        return 0 - 1
+    space_base(m, space) + n - 1
 
 // Whether a space exists on this device at all.
-pub fn space_exists(m: MbRegMap, space: Int) -> Bool []
-    todo("modbus-nv.mbmap.space_exists")
+pub @tier(embedded)
+fn space_exists(m: MbRegMap, space: Int) -> Bool []
+    // A count of zero is how this package says a device does not have
+    // the space, and it is the only spelling: a base with no count is
+    // a range nobody can read.
+    space_count(m, space) > 0
 
 // The same map with one space replaced.
-pub fn with_space(m: MbRegMap, space: Int, base: Int, count: Int) -> MbRegMap []
-    todo("modbus-nv.mbmap.with_space")
+pub @tier(embedded)
+fn with_space(m: MbRegMap, space: Int, base: Int, count: Int) -> MbRegMap []
+    // The other three spaces are carried through as they were, so a
+    // configuration assembled one space at a time keeps what it built.
+    if space == MB_SPACE_COIL
+        return reg_map(base, count, m.discrete_base, m.discrete_count,
+                       m.holding_base, m.holding_count, m.input_base, m.input_count)
+    if space == MB_SPACE_DISCRETE
+        return reg_map(m.coil_base, m.coil_count, base, count,
+                       m.holding_base, m.holding_count, m.input_base, m.input_count)
+    if space == MB_SPACE_HOLDING
+        return reg_map(m.coil_base, m.coil_count, m.discrete_base, m.discrete_count,
+                       base, count, m.input_base, m.input_count)
+    if space == MB_SPACE_INPUT
+        return reg_map(m.coil_base, m.coil_count, m.discrete_base, m.discrete_count,
+                       m.holding_base, m.holding_count, base, count)
+    // A space this package does not name leaves the map as it was
+    // rather than replacing a field nobody asked about.
+    m
 
 // ── The range check ──────────────────────────────────────────────────
 
@@ -192,8 +286,28 @@ pub fn with_space(m: MbRegMap, space: Int, base: Int, count: Int) -> MbRegMap []
 //     println("${mbmap.covers(m, mbmap.MB_SPACE_HOLDING, 60, 4)}")   // true
 //     println("${mbmap.covers(m, mbmap.MB_SPACE_HOLDING, 60, 8)}")   // false
 // ```
-pub fn covers(m: MbRegMap, space: Int, start: Int, count: Int) -> Bool []
-    todo("modbus-nv.mbmap.covers")
+pub @tier(embedded)
+fn covers(m: MbRegMap, space: Int, start: Int, count: Int) -> Bool []
+    // A range of nothing is not a range, and a space that does not
+    // exist has a last address of -1, so both refusals are arithmetic
+    // rather than cases.
+    if count <= 0
+        return false
+    if start < space_base(m, space)
+        return false
+    // The whole range and not its first address, which is
+    // `mbpdu.req_last`'s arithmetic written out: the last address the
+    // range touches against the last the space has.
+    start + count - 1 <= space_last(m, space)
+
+// Whether a check refused.  An optional is matched rather than
+// compared, and one spelling of the question is what keeps `serves`
+// and `serve` reading the same way.
+@tier(embedded)
+fn refused(e: ?MbError) -> Bool
+    match e
+        Some(_) => true
+        None    => false
 
 // Whether this map can serve this request, both halves of function 23
 // included.
@@ -211,8 +325,25 @@ pub fn covers(m: MbRegMap, space: Int, start: Int, count: Int) -> Bool []
 //     let m = mbmap.holding_only(0, 64)
 //     println("${mbmap.serves(m, mbpdu.read_req(3, 0, 10))}")   // true
 // ```
-pub fn serves(m: MbRegMap, q: MbReq) -> Bool []
-    todo("modbus-nv.mbmap.serves")
+pub @tier(rt)
+fn serves(m: MbRegMap, q: MbReq) -> Bool []
+    // One question and one answer: the range check is `check_serves`
+    // and asking it twice in two spellings is how the off-by-one gets
+    // into one of them.
+    not refused(check_serves(m, q))
+
+// How many units a request addresses in its own space.
+//
+// A single write carries a value rather than a quantity — `mbpdu`'s
+// `count` field is 0 for functions 5 and 6 — so the range it covers is
+// one unit at its address.  `mbpdu.req_last` answers the same way, and
+// the two have to agree or a map that covers the address a write goes
+// to would refuse it.
+@tier(embedded)
+fn range_count(q: MbReq) -> Int
+    if mbpdu.req_count(q) > 0
+        return mbpdu.req_count(q)
+    1
 
 // The exception code this map would answer this request with, or 0
 // when it can serve it.
@@ -222,12 +353,43 @@ pub fn serves(m: MbRegMap, q: MbReq) -> Bool []
 // distinction is worth drawing: "this address does not exist" sends a
 // client to its configuration and "this device does not do coils" sends
 // it to the manual.
-pub fn exception_for(m: MbRegMap, q: MbReq) -> Int []
-    todo("modbus-nv.mbmap.exception_for")
+pub @tier(embedded)
+fn exception_for(m: MbRegMap, q: MbReq) -> Int []
+    // A space the device does not have is exception 1: the function is
+    // refused, and no address would have worked.
+    if not space_exists(m, space_of(q.fc))
+        return mbpdu.MB_EX_ILLEGAL_FUNCTION
+    // A range that does not exist inside a space that does is
+    // exception 2, and it is the same answer for a write as for a
+    // read.
+    if not covers(m, space_of(q.fc), mbpdu.req_start(q), range_count(q))
+        return mbpdu.MB_EX_ILLEGAL_DATA_ADDRESS
+    // Function 23's write half, which a covered read says nothing
+    // about: a request whose two halves are in different places can
+    // have one of them missing.
+    if mbpdu.req_fc(q) == mbpdu.MB_FC_READ_WRITE_MULTIPLE
+        if not covers(m, write_space_of(mbpdu.req_fc(q)), mbpdu.req_write_start(q), mbpdu.req_write_count(q))
+            return mbpdu.MB_EX_ILLEGAL_DATA_ADDRESS
+    // Nothing wrong with the request and nothing missing from the map,
+    // which is the only case a handler is called in.
+    0
 
 // Why this map cannot serve this request, or nothing.
-pub fn check_serves(m: MbRegMap, q: MbReq) -> ?MbError []
-    todo("modbus-nv.mbmap.check_serves")
+pub @tier(rt)
+fn check_serves(m: MbRegMap, q: MbReq) -> ?MbError []
+    // The space first, because "this device does not do coils" is a
+    // different answer from "that coil does not exist" and a caller
+    // acts on the two differently.
+    if not space_exists(m, space_of(q.fc))
+        return Some(MbUnsupportedFunction(mbpdu.req_fc(q)))
+    if not covers(m, space_of(q.fc), mbpdu.req_start(q), range_count(q))
+        return Some(MbNotInMap(mbpdu.req_start(q), range_count(q)))
+    // And the write half of function 23, whose address is nowhere near
+    // the read half's.
+    if mbpdu.req_fc(q) == mbpdu.MB_FC_READ_WRITE_MULTIPLE
+        if not covers(m, write_space_of(mbpdu.req_fc(q)), mbpdu.req_write_start(q), mbpdu.req_write_count(q))
+            return Some(MbNotInMap(mbpdu.req_write_start(q), mbpdu.req_write_count(q)))
+    None
 
 // The offset of `address` from a space's base, or -1 when it is
 // outside.
@@ -236,8 +398,15 @@ pub fn check_serves(m: MbRegMap, q: MbReq) -> ?MbError []
 // registers start at 40000 on the wire has them at 0 in its array, and
 // doing that subtraction here rather than in the handler is what stops
 // it being done twice or not at all.
-pub fn offset_in(m: MbRegMap, space: Int, address: Int) -> Int []
-    todo("modbus-nv.mbmap.offset_in")
+pub @tier(embedded)
+fn offset_in(m: MbRegMap, space: Int, address: Int) -> Int []
+    let base = space_base(m, space)
+    // One comparison for both ends, which is what makes a space with a
+    // count of 0 refuse every address including 0: its last address is
+    // -1.
+    if address < base or address > space_last(m, space)
+        return 0 - 1
+    address - base
 
 // ── The handler ──────────────────────────────────────────────────────
 
@@ -279,21 +448,85 @@ pub trait MbHandler[e]
     // question a server would skip.
     fn mb_is_busy(self) -> Bool
 
+// A one-byte data field: an exception's reason, and the single coil a
+// write turns on or off.
+@tier(rt)
+fn one_byte(value: Int) -> Bytes
+    bytes.u8(value)
+
+// A single coil write's value as the packed bit a handler writes.
+//
+// 0xFF00 is on and 0x0000 is off, and a value that is neither is
+// refused before this is reached.
+@tier(embedded)
+fn coil_byte(value: Int) -> Int
+    if mbpdu.coil_is_on(value)
+        return 1
+    0
+
+// A write's answer: the handler's refusal as a fault, or the empty
+// data field a write response carries — a write is answered by its
+// header's echo and has no data at all.
+@tier(rt)
+fn written(e: ?MbError) -> Result<Bytes, MbError>
+    match e
+        Some(err) => Err(err)
+        None      => Ok(bytes.zeros(0))
+
 // Serve one request against a map and a handler.
 //
 // `[e]` — the cost is the handler's.  The answer is the response's
 // data bytes; the response header is `mbpdu`'s and the framing is
 // `mbrtu`'s or `mbtcp`'s, so this one function is the whole of a
 // server's protocol handling and none of its transport.
-pub fn serve<H: MbHandler[e]>(h: H, m: MbRegMap, q: MbReq) -> Result<Bytes, MbError> [e]
-    todo("modbus-nv.mbmap.serve")
+pub @tier(rt)
+fn serve<H: MbHandler[e]>(h: H, m: MbRegMap, q: MbReq) -> Result<Bytes, MbError> [e]
+    // The request's own arithmetic first: a quantity past its
+    // function's limit or a coil value that is neither of the two
+    // allowed is exception 3 from any conforming server, whatever the
+    // map happens to hold.
+    if refused(mbpdu.check_req(q))
+        return Ok(one_byte(mbpdu.exception_for(q)))
+    // The map next, so a handler is never asked for an address that
+    // does not exist.  Both refusals are RESPONSES and not faults:
+    // the exchange succeeded and the server declined.
+    let ex = exception_for(m, q)
+    if ex != 0
+        return Ok(one_byte(ex))
+    // A busy device refuses a write and usually still answers a read,
+    // which is `busy_refuses`'s policy rather than a rule buried here.
+    if h.mb_is_busy() and busy_refuses(q)
+        return Ok(one_byte(mbpdu.MB_EX_SERVER_BUSY))
+    // Functions 15, 16 and 23 carry their write data BESIDE the
+    // request — `mbpdu` says so of `write_multiple_req`, and it is why
+    // `mbclient.request` takes a `data` argument — so a request handed
+    // over on its own has none.  The refusal names the length it is
+    // short of rather than performing half of what was asked.
+    if mbpdu.req_fc(q) == mbpdu.MB_FC_WRITE_MULTIPLE_COILS or mbpdu.req_fc(q) == mbpdu.MB_FC_WRITE_MULTIPLE_HOLDING or mbpdu.req_fc(q) == mbpdu.MB_FC_READ_WRITE_MULTIPLE
+        return Err(MbShortFrame(want: mbpdu.req_len(q), have: 0))
+    let fc = mbpdu.req_fc(q)
+    // A read's answer is the handler's bytes, which are already in the
+    // layout the response's byte count claims.
+    if fc == mbpdu.MB_FC_READ_COILS
+        return h.mb_read_coils(mbpdu.req_start(q), mbpdu.req_count(q))
+    if fc == mbpdu.MB_FC_READ_DISCRETE_INPUTS
+        return h.mb_read_discrete(mbpdu.req_start(q), mbpdu.req_count(q))
+    if fc == mbpdu.MB_FC_READ_HOLDING
+        return h.mb_read_holding(mbpdu.req_start(q), mbpdu.req_count(q))
+    if fc == mbpdu.MB_FC_READ_INPUT
+        return h.mb_read_input(mbpdu.req_start(q), mbpdu.req_count(q))
+    // And a write's is the one unit the request carries: a coil as one
+    // packed bit, a register as two big-endian bytes.
+    if fc == mbpdu.MB_FC_WRITE_SINGLE_COIL
+        return written(h.mb_write_coils(mbpdu.req_start(q), 1,
+                                        one_byte(coil_byte(mbpdu.req_value(q)))))
+    written(h.mb_write_holding(mbpdu.req_start(q), 1, bytes.u16_be(mbpdu.req_value(q))))
 
 // The response header `serve`'s answer belongs in.
 //
-// Separate from `serve` because a `@value` struct cannot be part of a
-// `Result` (E2015), so one call cannot answer both the header and the
-// bytes — the same constraint every other fallible pair in this
-// package meets.
+// Separate from `serve` because one call cannot answer both the header
+// and the bytes — the same shape every other fallible pair in this
+// package has.
 //
 // ```novo
 // use mbmap
@@ -304,8 +537,22 @@ pub fn serve<H: MbHandler[e]>(h: H, m: MbRegMap, q: MbReq) -> Result<Bytes, MbEr
 //     let r = mbmap.response_for(m, mbpdu.read_req(3, 0, 10))
 //     println("${mbpdu.rsp_byte_count(r)}")   // 20
 // ```
-pub fn response_for(m: MbRegMap, q: MbReq) -> MbRsp []
-    todo("modbus-nv.mbmap.response_for")
+pub @tier(embedded)
+fn response_for(m: MbRegMap, q: MbReq) -> MbRsp []
+    // A request the map cannot serve is answered rather than dropped,
+    // which is the whole distinction this package is built on.
+    let ex = exception_for(m, q)
+    if ex != 0
+        return mbpdu.exception_rsp(mbpdu.req_fc(q), ex)
+    // A read answers with its byte count, and function 23 answers the
+    // read half alone: the specification echoes neither address back.
+    if mbpdu.is_read_function(q.fc)
+        return mbpdu.read_rsp(mbpdu.req_fc(q), mbpdu.expected_byte_count(q))
+    // A write is answered by an echo of what it was told: the value
+    // for a single write, the quantity for a multiple one.
+    if mbpdu.req_fc(q) == mbpdu.MB_FC_WRITE_SINGLE_COIL or mbpdu.req_fc(q) == mbpdu.MB_FC_WRITE_SINGLE_HOLDING
+        return mbpdu.write_rsp(mbpdu.req_fc(q), mbpdu.req_start(q), mbpdu.req_value(q))
+    mbpdu.write_rsp(mbpdu.req_fc(q), mbpdu.req_start(q), mbpdu.req_count(q))
 
 // Whether a busy handler should answer exception 6 to this request.
 //
@@ -313,8 +560,12 @@ pub fn response_for(m: MbRegMap, q: MbReq) -> MbRsp []
 // usually is not, which is a policy rather than a rule — so it is a
 // named function a server can ignore rather than behaviour buried in
 // `serve`.
-pub fn busy_refuses(q: MbReq) -> Bool []
-    todo("modbus-nv.mbmap.busy_refuses")
+pub @tier(embedded)
+fn busy_refuses(q: MbReq) -> Bool []
+    // Every code that writes, and function 23 with them: a device in
+    // the middle of a long command can usually still be read, and the
+    // answer to a write is one it must act on.
+    mbpdu.is_write_function(q.fc)
 
 // ── Packing what a handler answers ───────────────────────────────────
 
@@ -327,16 +578,27 @@ pub fn busy_refuses(q: MbReq) -> Bool []
 // fn main() [io]
 //     println("${mbmap.bits_to_bytes(9)}")   // 2
 // ```
-pub fn bits_to_bytes(count: Int) -> Int []
-    todo("modbus-nv.mbmap.bits_to_bytes")
+pub @tier(embedded)
+fn bits_to_bytes(count: Int) -> Int []
+    // Rounded up rather than truncated, because nine coils take two
+    // bytes and a response whose byte count is one short is a response
+    // a client refuses for the wrong reason.  Seven rather than eight
+    // so that a count of 0 answers 0.
+    (count + 7) / 8
 
 // How many bytes `count` registers occupy: twice `count`.
-pub fn regs_to_bytes(count: Int) -> Int []
-    todo("modbus-nv.mbmap.regs_to_bytes")
+pub @tier(embedded)
+fn regs_to_bytes(count: Int) -> Int []
+    // Sixteen bits each and no packing, which is the arithmetic a
+    // register read never has to round.
+    count * 2
 
 // Which byte of a packed bit run holds bit `i`.
-pub fn bit_byte_index(i: Int) -> Int []
-    todo("modbus-nv.mbmap.bit_byte_index")
+pub @tier(embedded)
+fn bit_byte_index(i: Int) -> Int []
+    // Eight to a byte, so the byte is the quotient: bit 7 is in byte
+    // 0 and bit 8 is in byte 1.
+    i / 8
 
 // Which bit of that byte, counted from the LEAST significant.
 //
@@ -352,24 +614,51 @@ pub fn bit_byte_index(i: Int) -> Int []
 //     println("${mbmap.bit_in_byte(0)}")   // 0
 //     println("${mbmap.bit_in_byte(8)}")   // 0
 // ```
-pub fn bit_in_byte(i: Int) -> Int []
-    todo("modbus-nv.mbmap.bit_in_byte")
+pub @tier(embedded)
+fn bit_in_byte(i: Int) -> Int []
+    // The remainder, masked rather than computed, so that a negative
+    // index cannot answer a bit outside the byte.
+    i & 7
 
 // The high byte of a register value, which goes out first.
-pub fn reg_high_byte(value: Int) -> Int []
-    todo("modbus-nv.mbmap.reg_high_byte")
+pub @tier(embedded)
+fn reg_high_byte(value: Int) -> Int []
+    // The unsigned shift, because a register is sixteen bits and a
+    // value with the top bit set is not a negative number here.
+    (value >>> 8) & 0xFF
 
 // The low byte, which goes out second.
-pub fn reg_low_byte(value: Int) -> Int []
-    todo("modbus-nv.mbmap.reg_low_byte")
+pub @tier(embedded)
+fn reg_low_byte(value: Int) -> Int []
+    // The low eight bits, and the byte that goes out second: Modbus
+    // words are big-endian and only the RTU checksum is not.
+    value & 0xFF
+
+// The byte at `i` of a buffer, or 0 when `i` is outside it.
+//
+// A response's length is a field the wire can lie about, so reading
+// past what arrived has to be a value rather than a trap.
+@tier(rt)
+fn byte_of(data: Bytes, i: Int) -> Int
+    bytes.byte_at(data, i) ?? 0
 
 // The register value at `i` inside a big-endian run of bytes.
-pub fn reg_at(data: Bytes, i: Int) -> Int []
-    todo("modbus-nv.mbmap.reg_at")
+pub @tier(rt)
+fn reg_at(data: Bytes, i: Int) -> Int []
+    // High byte first, which is the order the two arrive in: swapping
+    // these two is the classic register byte-order bug.
+    let high = byte_of(data, i * 2)
+    let low = byte_of(data, i * 2 + 1)
+    high * 256 + low
 
 // Whether bit `i` is set inside a packed run of bytes.
-pub fn bit_at(data: Bytes, i: Int) -> Bool []
-    todo("modbus-nv.mbmap.bit_at")
+pub @tier(rt)
+fn bit_at(data: Bytes, i: Int) -> Bool []
+    // Least significant bit first, so coil 0 is bit 0 of byte 0 —
+    // which is the opposite of the order a person writes a bit
+    // pattern down.
+    let mask = 1 << bit_in_byte(i)
+    (byte_of(data, bit_byte_index(i)) & mask) != 0
 
 // ── Wire addresses and manual addresses ──────────────────────────────
 
@@ -389,9 +678,27 @@ pub fn bit_at(data: Bytes, i: Int) -> Bool []
 //     println("${mbmap.wire_from_manual(40001, true)}")   // 0
 //     println("${mbmap.wire_from_manual(1, false)}")      // 0
 // ```
-pub fn wire_from_manual(manual: Int, has_space_prefix: Bool) -> Int []
-    todo("modbus-nv.mbmap.wire_from_manual")
+pub @tier(embedded)
+fn wire_from_manual(manual: Int, has_space_prefix: Bool) -> Int []
+    // The two register spaces' leading digits, and only those: 4 for
+    // holding registers and 3 for input registers.  A coil's number
+    // carries no digit to strip, so a number small enough to be one
+    // falls through to the count-from-one conversion below.
+    if has_space_prefix and manual >= 40001
+        return manual - 40001
+    if has_space_prefix and manual >= 30001
+        return manual - 30001
+    manual - 1
 
 // The manual's number for a wire address.
-pub fn manual_from_wire(address: Int, space: Int, has_space_prefix: Bool) -> Int []
-    todo("modbus-nv.mbmap.manual_from_wire")
+pub @tier(embedded)
+fn manual_from_wire(address: Int, space: Int, has_space_prefix: Bool) -> Int []
+    // The other direction of the same two digits, and a coil is the
+    // case the flag changes nothing for: `manual_from_wire(0, COIL,
+    // true)` is 1, because a coil's manual number is its address plus
+    // one and there is no digit in front of it.
+    if has_space_prefix and space == MB_SPACE_HOLDING
+        return address + 40001
+    if has_space_prefix and space == MB_SPACE_INPUT
+        return address + 30001
+    address + 1
