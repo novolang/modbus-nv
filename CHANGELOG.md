@@ -131,6 +131,12 @@ was verified on, `novo = ">= 0.20.2"`.
   divergence is filed against the toolchain as
   `interp/recv-would-block-is-stale-after-recv-bytes-under-interp`.
 
+This release requires novo 0.23.0 or later.
+
+## 0.0.4 — 2026-10-25
+
+A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.
+
 ## 0.0.3 — 2026-10-06
 
 README and comments only.  No signature, type or effect row changed, and

@@ -32,7 +32,7 @@ category    = "embedded"
 tags        = ["modbus", "modbus-rtu", "modbus-tcp", "rs485", "plc", "scada", "gateway", "embedded"]
 repository  = "https://github.com/novolang/modbus-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.20.2"
+novo        = ">= 0.23.0"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
