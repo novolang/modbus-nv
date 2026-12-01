@@ -1,12 +1,9 @@
 // mbserver_tests.nv — the address map, the handler, and the errors.
 //
-// THIS FILE IS THE ARGUMENT FOR `MbHandler[e]`.  The bench below
-// implements it with every method declaring `[]`, so a whole server's
-// request handling — the range checks, the exception decisions, the
-// packing — is exercisable with no device, no socket and no
-// permissions.  That is why `mbmap` is in a `core` package despite
-// being the server half, and it is what lets a gateway's protocol
-// behaviour be a table rather than a run against a PLC.
+// The bench below implements `MbHandler[e]` with every method declaring
+// `[]`, so a server's request handling — the range checks, the
+// exception decisions, the packing — runs with no device and no
+// socket.
 
 use std.test
 use mbmap
@@ -74,15 +71,15 @@ fn test_two_of_the_four_spaces_cannot_be_written_at_all() [io]
     test.case("not a policy a device chooses: there is no function code that writes them, so a server accepting one accepted a request nothing could have sent")
     test.assert(mbmap.space_is_writable(mbmap.MB_SPACE_COIL))
     test.assert(mbmap.space_is_writable(mbmap.MB_SPACE_HOLDING))
-    test.assert(not mbmap.space_is_writable(mbmap.MB_SPACE_DISCRETE))
-    test.assert(not mbmap.space_is_writable(mbmap.MB_SPACE_INPUT))
+    test.assert(mbmap.space_is_writable(mbmap.MB_SPACE_DISCRETE) == false)
+    test.assert(mbmap.space_is_writable(mbmap.MB_SPACE_INPUT) == false)
 
 @test
 fn test_two_of_the_four_hold_bits() [io]
     test.assert(mbmap.space_is_bits(mbmap.MB_SPACE_COIL))
     test.assert(mbmap.space_is_bits(mbmap.MB_SPACE_DISCRETE))
-    test.assert(not mbmap.space_is_bits(mbmap.MB_SPACE_HOLDING))
-    test.assert(not mbmap.space_is_bits(mbmap.MB_SPACE_INPUT))
+    test.assert(mbmap.space_is_bits(mbmap.MB_SPACE_HOLDING) == false)
+    test.assert(mbmap.space_is_bits(mbmap.MB_SPACE_INPUT) == false)
 
 @test
 fn test_function_twenty_three_writes_holding_registers_too() [io]
@@ -99,7 +96,7 @@ fn test_a_map_says_what_exists_and_a_count_of_zero_means_it_does_not() [io]
     test.assert(mbmap.space_exists(m, mbmap.MB_SPACE_COIL))
 
     let h = mbmap.holding_only(0, 64)
-    test.assert(not mbmap.space_exists(h, mbmap.MB_SPACE_COIL))
+    test.assert(mbmap.space_exists(h, mbmap.MB_SPACE_COIL) == false)
     test.assert_eq(mbmap.space_count(h, mbmap.MB_SPACE_COIL), 0)
     test.assert_eq(mbmap.space_last(h, mbmap.MB_SPACE_COIL), 0 - 1)
 
@@ -107,8 +104,8 @@ fn test_a_map_says_what_exists_and_a_count_of_zero_means_it_does_not() [io]
 fn test_an_empty_map_refuses_everything() [io]
     test.case("the safe default: better exception 2 to every request than reading whatever a handler returns for an address nobody configured")
     let m = mbmap.empty_map()
-    test.assert(not mbmap.serves(m, mbpdu.read_req(3, 0, 1)))
-    test.assert(not mbmap.serves(m, mbpdu.read_req(1, 0, 1)))
+    test.assert(mbmap.serves(m, mbpdu.read_req(3, 0, 1)) == false)
+    test.assert(mbmap.serves(m, mbpdu.read_req(1, 0, 1)) == false)
 
 @test
 fn test_the_whole_range_has_to_exist_and_not_just_its_start() [io]
@@ -116,16 +113,18 @@ fn test_the_whole_range_has_to_exist_and_not_just_its_start() [io]
     let m = mbmap.holding_only(0, 64)
     test.assert(mbmap.covers(m, mbmap.MB_SPACE_HOLDING, 0, 64))
     test.assert(mbmap.covers(m, mbmap.MB_SPACE_HOLDING, 60, 4))
-    test.assert(not mbmap.covers(m, mbmap.MB_SPACE_HOLDING, 60, 5))
+    test.assert(mbmap.covers(m, mbmap.MB_SPACE_HOLDING, 60, 5) == false)
     test.assert(mbmap.covers(m, mbmap.MB_SPACE_HOLDING, 63, 1))
-    test.assert(not mbmap.covers(m, mbmap.MB_SPACE_HOLDING, 64, 1))
+    test.assert(mbmap.covers(m, mbmap.MB_SPACE_HOLDING, 64, 1) == false)
 
 @test
 fn test_a_map_with_a_base_above_zero_excludes_what_is_below_it() [io]
     let m = mbmap.reg_map(0, 0, 0, 0, 40, 25, 0, 0)
     test.assert(mbmap.covers(m, mbmap.MB_SPACE_HOLDING, 40, 25))
-    test.assert(not mbmap.covers(m, mbmap.MB_SPACE_HOLDING, 39, 1))
-    test.assert(not mbmap.covers(m, mbmap.MB_SPACE_HOLDING, 65, 1))
+    test.assert(mbmap.covers(m, mbmap.MB_SPACE_HOLDING, 39, 1) == false)
+    test.case("40 and 25 registers end at 64, so 64 is in the map and 65 is not")
+    test.assert(mbmap.covers(m, mbmap.MB_SPACE_HOLDING, 64, 1))
+    test.assert(mbmap.covers(m, mbmap.MB_SPACE_HOLDING, 65, 1) == false)
     test.assert_eq(mbmap.space_last(m, mbmap.MB_SPACE_HOLDING), 64)
 
 @test
@@ -133,15 +132,15 @@ fn test_the_range_check_is_made_once_for_a_whole_request() [io]
     test.case("so a handler never range-checks and cannot get the off-by-one wrong in one of four places")
     let m = mbmap.holding_only(0, 64)
     test.assert(mbmap.serves(m, mbpdu.read_req(3, 0, 10)))
-    test.assert(not mbmap.serves(m, mbpdu.read_req(3, 60, 10)))
+    test.assert(mbmap.serves(m, mbpdu.read_req(3, 60, 10)) == false)
     test.assert(refused(mbmap.check_serves(m, mbpdu.read_req(3, 60, 10))))
 
 @test
 fn test_both_halves_of_function_twenty_three_are_checked() [io]
     let m = mbmap.holding_only(0, 64)
     test.assert(mbmap.serves(m, mbpdu.read_write_req(0, 10, 20, 5)))
-    test.assert(not mbmap.serves(m, mbpdu.read_write_req(0, 10, 60, 10)))
-    test.assert(not mbmap.serves(m, mbpdu.read_write_req(60, 10, 0, 5)))
+    test.assert(mbmap.serves(m, mbpdu.read_write_req(0, 10, 60, 10)) == false)
+    test.assert(mbmap.serves(m, mbpdu.read_write_req(60, 10, 0, 5)) == false)
 
 @test
 fn test_a_missing_range_and_a_missing_space_are_different_exceptions() [io]
@@ -177,7 +176,7 @@ fn test_the_response_header_comes_from_the_map_and_the_request() [io]
     let m = nominal()
     let r = mbmap.response_for(m, mbpdu.read_req(3, 0, 10))
     test.assert_eq(mbpdu.rsp_byte_count(r), 20)
-    test.assert(not mbpdu.rsp_is_exception(r))
+    test.assert(mbpdu.rsp_is_exception(r) == false)
 
     test.case("and a request the map cannot serve produces an exception response rather than a header for data that does not exist")
     let bad = mbmap.response_for(m, mbpdu.read_req(3, 60, 10))
@@ -188,7 +187,7 @@ fn test_the_response_header_comes_from_the_map_and_the_request() [io]
 fn test_a_busy_device_usually_still_answers_a_read() [io]
     test.case("a policy rather than a rule, so it is a named function a server can ignore rather than behaviour buried in serve")
     test.assert(mbmap.busy_refuses(mbpdu.write_single_req(6, 0, 1)))
-    test.assert(not mbmap.busy_refuses(mbpdu.read_req(3, 0, 10)))
+    test.assert(mbmap.busy_refuses(mbpdu.read_req(3, 0, 10)) == false)
 
 @test
 fn test_bits_pack_eight_to_a_byte_least_significant_first() [io]
@@ -222,7 +221,7 @@ fn test_a_bit_is_read_back_out_of_a_packed_run() [io]
     // 0x05 is bits 0 and 2 set, which is coils 1 and 3 on.
     let data = bytes.from_str("\x05")
     test.assert(mbmap.bit_at(data, 0))
-    test.assert(not mbmap.bit_at(data, 1))
+    test.assert(mbmap.bit_at(data, 1) == false)
     test.assert(mbmap.bit_at(data, 2))
 
 @test
@@ -247,7 +246,7 @@ fn test_a_map_can_be_edited_one_space_at_a_time() [io]
     let m = mbmap.with_space(mbmap.empty_map(), mbmap.MB_SPACE_HOLDING, 0, 64)
     test.assert_eq(mbmap.space_count(m, mbmap.MB_SPACE_HOLDING), 64)
     test.assert_eq(mbmap.space_base(m, mbmap.MB_SPACE_HOLDING), 0)
-    test.assert(not mbmap.space_exists(m, mbmap.MB_SPACE_COIL))
+    test.assert(mbmap.space_exists(m, mbmap.MB_SPACE_COIL) == false)
 
 // ── The errors ───────────────────────────────────────────────────────
 
@@ -277,9 +276,9 @@ fn test_a_transport_fault_is_worth_retrying_and_a_value_fault_is_not() [io]
     test.assert(mberr.is_retryable(MbTimedOut(1000)))
     test.assert(mberr.is_retryable(MbBadCrc(1, 2)))
     test.assert(mberr.is_retryable(MbShortFrame(8, 5)))
-    test.assert(not mberr.is_retryable(MbCountTooLarge(3, 126, 125)))
-    test.assert(not mberr.is_retryable(MbUnsupportedFunction(99)))
-    test.assert(not mberr.is_retryable(MbAddressTooLarge(65536)))
+    test.assert(mberr.is_retryable(MbCountTooLarge(3, 126, 125)) == false)
+    test.assert(mberr.is_retryable(MbUnsupportedFunction(99)) == false)
+    test.assert(mberr.is_retryable(MbAddressTooLarge(65536)) == false)
 
 @test
 fn test_a_local_refusal_and_a_line_problem_go_in_different_counters() [io]
@@ -287,14 +286,14 @@ fn test_a_local_refusal_and_a_line_problem_go_in_different_counters() [io]
     test.assert(mberr.is_local(MbCountTooLarge(3, 126, 125)))
     test.assert(mberr.is_local(MbBadCoilValue(1)))
     test.assert(mberr.is_local(MbBadUnitAddress(248)))
-    test.assert(not mberr.is_local(MbTimedOut(1000)))
-    test.assert(not mberr.is_local(MbBadCrc(1, 2)))
+    test.assert(mberr.is_local(MbTimedOut(1000)) == false)
+    test.assert(mberr.is_local(MbBadCrc(1, 2)) == false)
 
 @test
 fn test_waiting_for_a_reply_to_a_broadcast_has_its_own_name() [io]
     test.case("because the answer is a code change rather than a longer timeout")
     test.assert(mberr.is_local(MbBroadcastHasNoReply))
-    test.assert(not mberr.is_retryable(MbBroadcastHasNoReply))
+    test.assert(mberr.is_retryable(MbBroadcastHasNoReply) == false)
 
 @test
 fn test_the_error_trait_and_the_free_function_agree() [io]

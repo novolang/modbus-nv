@@ -1,22 +1,16 @@
-// mbclient_tests.nv — the retry policy, the poll arithmetic, and the
+// mbclient_tests.nv — the retry policy, the poll arithmetic, and a
 // transport that performs nothing.
 //
-// WHAT IS COVERED HERE IS WHAT A MODBUS CLIENT ACTUALLY IS.  Almost
-// nothing reads a device once: a client polls a fixed set of ranges on
-// a fixed interval, forever, over a link that drops.  So the
-// assertions are about the backoff table, whether a schedule fits its
-// interval, and where a 500-register read splits — not about
-// `read_holding`, which needs a device.
-//
-// WHAT IS NOT COVERED, and is named rather than left implicit: whether
-// a connection succeeds, what a real server answers, and how a link
-// behaves when it drops mid-request.  Those need a Modbus server on
-// the machine, and they belong in a consumer probe with one.
+// The assertions are about the backoff table, whether a schedule fits
+// its interval, and where a large read splits.  A connection to a
+// server and the replies it sends are tested in mbtcp_client_tests.nv,
+// against a socket on this host.
 
 use std.test
 use mbclient
 use mbpdu
 use mbrtu
+use mberr
 
 // A transport over nothing at all.
 //
@@ -72,8 +66,8 @@ fn test_a_retry_needs_both_a_retryable_fault_and_an_attempt_left() [io]
     let o = mbclient.default_options()
     test.assert(mbclient.should_retry(o, MbTimedOut(1000), 0))
     test.assert(mbclient.should_retry(o, MbTimedOut(1000), 2))
-    test.assert(not mbclient.should_retry(o, MbTimedOut(1000), 3))
-    test.assert(not mbclient.should_retry(o, MbUnsupportedFunction(99), 0))
+    test.assert(mbclient.should_retry(o, MbTimedOut(1000), 3) == false)
+    test.assert(mbclient.should_retry(o, MbUnsupportedFunction(99), 0) == false)
 
 @test
 fn test_an_exception_goes_down_a_different_retry_path() [io]
@@ -81,15 +75,15 @@ fn test_an_exception_goes_down_a_different_retry_path() [io]
     let o = mbclient.default_options()
     test.assert(mbclient.should_retry_exception(o, mbpdu.MB_EX_SERVER_BUSY, 0))
     test.assert(mbclient.should_retry_exception(o, mbpdu.MB_EX_ACKNOWLEDGE, 0))
-    test.assert(not mbclient.should_retry_exception(o,
+    test.assert(mbclient.should_retry_exception(o,
                                                 mbpdu.MB_EX_ILLEGAL_DATA_ADDRESS,
-                                                0))
-    test.assert(not mbclient.should_retry_exception(o, mbpdu.MB_EX_ILLEGAL_FUNCTION,
-                                                0))
+                                                0) == false)
+    test.assert(mbclient.should_retry_exception(o, mbpdu.MB_EX_ILLEGAL_FUNCTION,
+                                                0) == false)
 
     test.case("and the attempt limit still applies")
-    test.assert(not mbclient.should_retry_exception(o, mbpdu.MB_EX_SERVER_BUSY,
-                                                3))
+    test.assert(mbclient.should_retry_exception(o, mbpdu.MB_EX_SERVER_BUSY,
+                                                3) == false)
 
 @test
 fn test_the_unit_can_be_changed_for_a_gateways_several_devices() [io]
@@ -105,7 +99,7 @@ fn test_a_poll_schedule_either_fits_its_interval_or_drifts() [io]
                 < mbclient.requests_per_interval(8, 9, 9600, 1000))
 
     test.assert(mbclient.schedule_fits(1, 8, 9, 9600, 1000))
-    test.assert(not mbclient.schedule_fits(1000, 8, 255, 9600, 1000))
+    test.assert(mbclient.schedule_fits(1000, 8, 255, 9600, 1000) == false)
 
 @test
 fn test_a_faster_line_fits_more_requests() [io]
@@ -185,11 +179,12 @@ fn test_the_options_are_six_numbers_a_caller_can_build_and_assert_on() [io]
 fn test_the_connections_own_readers_answer_what_it_was_built_with() [io, net, time]
     test.case("what is NOT covered is whether the connection succeeds, which needs a server on the machine")
     match mbclient.connect("192.0.2.1", 502, mbclient.default_options())
-        Ok(c)  =>
+        Ok(c0) =>
+            var c = c0
             test.assert_eq(mbclient.client_host(c), "192.0.2.1")
             test.assert(mbclient.client_transaction(c) >= 0)
             test.assert_eq(mbclient.timeout_ms(mbclient.client_options(c)), 1000)
-            match mbclient.close(c)
+            match mbclient.close(var c)
                 None    => test.assert(true)
                 Some(_) => test.assert(true)
         Err(_) => test.assert(true)
@@ -198,32 +193,33 @@ fn test_the_connections_own_readers_answer_what_it_was_built_with() [io, net, ti
 fn test_every_request_shape_is_reachable_from_the_client() [io, net, time]
     test.case("nine functions over one exchange, so a caller writes read_holding rather than assembling a PDU")
     match mbclient.connect("192.0.2.1", 502, mbclient.default_options())
-        Ok(c)  =>
-            match mbclient.read_input(c, 0, 10)
+        Ok(c0) =>
+            var c = c0
+            match mbclient.read_input(var c, 0, 10)
                 Ok(_)  => test.assert(true)
                 Err(_) => test.assert(true)
-            match mbclient.read_coils(c, 0, 8)
+            match mbclient.read_coils(var c, 0, 8)
                 Ok(_)  => test.assert(true)
                 Err(_) => test.assert(true)
-            match mbclient.read_discrete(c, 0, 8)
+            match mbclient.read_discrete(var c, 0, 8)
                 Ok(_)  => test.assert(true)
                 Err(_) => test.assert(true)
-            match mbclient.write_holding(c, 0, 0x1234)
+            match mbclient.write_holding(var c, 0, 0x1234)
                 Ok(_)  => test.assert(true)
                 Err(_) => test.assert(true)
-            match mbclient.write_coil(c, 0, true)
+            match mbclient.write_coil(var c, 0, true)
                 Ok(_)  => test.assert(true)
                 Err(_) => test.assert(true)
-            match mbclient.write_holdings(c, 0, 2, nothing())
+            match mbclient.write_holdings(var c, 0, 2, nothing())
                 Ok(_)  => test.assert(true)
                 Err(_) => test.assert(true)
-            match mbclient.write_coils(c, 0, 8, nothing())
+            match mbclient.write_coils(var c, 0, 8, nothing())
                 Ok(_)  => test.assert(true)
                 Err(_) => test.assert(true)
-            match mbclient.read_write_holdings(c, 0, 10, 20, 5, nothing())
+            match mbclient.read_write_holdings(var c, 0, 10, 20, 5, nothing())
                 Ok(_)  => test.assert(true)
                 Err(_) => test.assert(true)
-            match mbclient.request(c, mbpdu.read_req(3, 0, 10), nothing())
+            match mbclient.request(var c, mbpdu.read_req(3, 0, 10), nothing())
                 Ok(_)  => test.assert(true)
                 Err(_) => test.assert(true)
         Err(_) => test.assert(true)
@@ -234,11 +230,11 @@ fn test_the_exception_is_read_off_the_last_response() [io, net, time]
     match mbclient.connect("192.0.2.1", 502, mbclient.default_options())
         Ok(c)  =>
             let r = mbclient.last_response(c)
-            test.assert(not mbpdu.rsp_is_exception(r) or mbpdu.rsp_is_exception(r))
+            test.assert(mbpdu.rsp_is_exception(r) or mbpdu.rsp_is_exception(r) == false)
         Err(_) => test.assert(true)
 
 @test
 fn test_a_coil_write_takes_a_bool_rather_than_the_wire_value() [io]
     test.case("0xFF00 and 0x0000 are the only legal values, so a caller should not be able to write a third")
     test.assert(mbpdu.coil_value_ok(mbpdu.MB_COIL_ON))
-    test.assert(not mbpdu.coil_value_ok(1))
+    test.assert(mbpdu.coil_value_ok(1) == false)

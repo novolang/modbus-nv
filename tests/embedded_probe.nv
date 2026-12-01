@@ -1,44 +1,21 @@
-// embedded_probe.nv — this package's device claim, as a program that
-// either builds for a Cortex-M or does not.
+// embedded_probe.nv — the package's device claim, as a program that
+// builds for a Cortex-M and runs on the emulated MPS2 AN386.
 //
-// It is not a test.  `scripts/shard_audit.sh`'s `core-embedded` row
-// copies it and the modules it names into a package of its own and
-// runs
+// `scripts/shard_audit.sh`'s `core-embedded` row copies this file and
+// the modules it names into a package of its own and runs
 //
 //   novo build --target=nrf52-qemu src/probe.nv
 //
-// which produces a real Cortex-M4 ELF or fails.
+// The probe covers the protocol data unit and both framings, `mbpdu`,
+// `mbrtu` and `mbtcp`, the arithmetic a gateway runs between an RS-485
+// line and a radio.  `mbserial`, the server and client that move the
+// bytes, has its own device program, `examples/embedded/modbus_demo`,
+// which runs on the emulator and on boards.  `mbclient` opens sockets
+// and is left out.
 //
-// WHAT THE CLAIM COVERS: the codec and both framings — `mbpdu`,
-// `mbrtu` and `mbtcp`.  THE CONSUMER IS A GATEWAY: a sensorhub-class
-// device with an RS-485 port on one side and a radio on the other,
-// decoding a request in a UART interrupt on a part with 64 KB of RAM
-// and re-encoding it onto the other wire.  That device runs all three
-// modules, and the functions it runs cannot allocate: the arithmetic
-// is `@tier(embedded)`, and the functions that build an error value or
-// reach one are `@tier(rt)` and stay off this path — which is what
-// this file exists to keep true.
-//
-// WHAT IS DELIBERATELY OUT.  `mbclient` is `host` and named in the
-// manifest's `host_modules`, so the audit leaves it behind.  `mbcrc`
-// is the one module that names crc-nv, and leaving it out keeps the
-// probe's closure to this package's own sources — which is why
-// `mbrtu` takes and answers a CRC as an `Int`, and why a gateway whose
-// microcontroller has a CRC peripheral passes its hardware's answer
-// in.  `mbmap` is `core` and would build; it is not named here because
-// a gateway forwards rather than serves, and a server on a device is a
-// second claim rather than this one.
-//
-// WHAT THE TIER CHECKS.  The bodies under `src/` are implemented, so
-// this build is the whole codec and both framings linked for a
-// Cortex-M4, with every function in them carrying its tier: the
-// arithmetic is `@tier(embedded)`, and the functions that build an
-// error value — an enum variant with a payload, which is a heap cell —
-// or reach one are `@tier(rt)`.  `score` is `@tier(embedded)` and
-// stays on the embedded side of that line.  The probe is BUILT and
-// not run — a run needs a board or an emulator harness around it — so
-// what it proves is that the device build succeeds; the count `main`
-// compares against was measured by running `score` on the host.
+// `score` folds every answer it checks into one count, and `main` prints
+// Pass when the count is the number of checks, so a run on a device
+// that disagrees with the host says how many it lost.
 
 use mbpdu
 use mbrtu
@@ -94,13 +71,13 @@ fn score() -> Int
 
     if mbpdu.is_bit_function(mbpdu.MB_FC_READ_COILS)
         n = n + 1
-    if not mbpdu.is_bit_function(mbpdu.MB_FC_READ_HOLDING)
+    if mbpdu.is_bit_function(mbpdu.MB_FC_READ_HOLDING) == false
         n = n + 1
     if mbpdu.is_write_function(mbpdu.MB_FC_WRITE_SINGLE_COIL)
         n = n + 1
     if mbpdu.is_supported(mbpdu.MB_FC_READ_WRITE_MULTIPLE)
         n = n + 1
-    if not mbpdu.is_supported(99)
+    if mbpdu.is_supported(99) == false
         n = n + 1
 
     // Bits pack eight to a byte and words take two each, which is the
@@ -113,10 +90,10 @@ fn score() -> Int
     // A single coil write carries 0xFF00 or 0x0000 and nothing else.
     if mbpdu.coil_is_on(mbpdu.MB_COIL_ON)
         n = n + 1
-    if not mbpdu.coil_value_ok(1)
+    if mbpdu.coil_value_ok(1) == false
         n = n + 1
 
-    // ── An exception is a RESPONSE ───────────────────────────────────
+    // ── An exception is a response ───────────────────────────────────
     let ex = mbpdu.exception_rsp(mbpdu.MB_FC_READ_HOLDING,
                                  mbpdu.MB_EX_ILLEGAL_DATA_ADDRESS)
     if mbpdu.rsp_is_exception(ex)
@@ -129,12 +106,12 @@ fn score() -> Int
     if mbpdu.rsp_byte(ex, 0) == mbpdu.MB_FC_READ_HOLDING + mbpdu.MB_EXCEPTION_FLAG
         n = n + 1
     let ok = mbpdu.read_rsp(mbpdu.MB_FC_READ_HOLDING, 20)
-    if not mbpdu.rsp_is_exception(ok)
+    if mbpdu.rsp_is_exception(ok) == false
         n = n + 1
     // Busy means wait; an illegal address never will not.
     if mbpdu.exception_is_transient(mbpdu.MB_EX_SERVER_BUSY)
         n = n + 1
-    if not mbpdu.exception_is_transient(mbpdu.MB_EX_ILLEGAL_DATA_ADDRESS)
+    if mbpdu.exception_is_transient(mbpdu.MB_EX_ILLEGAL_DATA_ADDRESS) == false
         n = n + 1
 
     // ── RTU framing, which has no delimiter ──────────────────────────
@@ -155,15 +132,15 @@ fn score() -> Int
     // 1 to 247, with 0 the broadcast nobody answers.
     if mbrtu.address_is_valid(UNIT)
         n = n + 1
-    if not mbrtu.address_is_valid(248)
+    if mbrtu.address_is_valid(248) == false
         n = n + 1
     if mbrtu.is_broadcast(mbrtu.MB_ADDR_BROADCAST)
         n = n + 1
-    if not mbrtu.expects_reply(mbrtu.MB_ADDR_BROADCAST)
+    if mbrtu.expects_reply(mbrtu.MB_ADDR_BROADCAST) == false
         n = n + 1
     if mbrtu.addressed_to_us(mbrtu.MB_ADDR_BROADCAST, UNIT)
         n = n + 1
-    if not mbrtu.addressed_to_us(2, UNIT)
+    if mbrtu.addressed_to_us(2, UNIT) == false
         n = n + 1
 
     // The silence: 3.5 characters below 19200 baud, a fixed 1750 µs at
@@ -212,11 +189,11 @@ fn score() -> Int
     // whole of framing over TCP.
     if mbtcp.MB_TCP_HEADER_PREFIX == 6
         n = n + 1
-    // A reply is paired by transaction AND unit, because a gateway may
+    // A reply is paired by transaction and unit, because a gateway may
     // reuse an identifier across the devices behind it.
     if mbtcp.mbap_answers(mbtcp.mbap(7, UNIT, 5), h)
         n = n + 1
-    if not mbtcp.mbap_answers(mbtcp.mbap(7, 2, 5), h)
+    if mbtcp.mbap_answers(mbtcp.mbap(7, 2, 5), h) == false
         n = n + 1
     if mbtcp.next_transaction(65535) == 0
         n = n + 1
@@ -232,11 +209,7 @@ fn score() -> Int
 @tier(rt)
 fn main() [hw, time]
     bsp.board.init()
-    // 60 is the number of checks in `score`, measured by running the
-    // same function on the host.  The failure line names the probe
-    // rather than counting what it lost: a decimal formatter is one
-    // more thing the linked shape would need, and the claim here is
-    // that the path `score` walks allocates nothing.
+    // 60 is the number of checks in `score`.
     let n = score()
     if n == 60
         hal.uart.write("PASS: modbus-embedded\n")

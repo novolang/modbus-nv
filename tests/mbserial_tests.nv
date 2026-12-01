@@ -1,0 +1,757 @@
+// mbserial_tests.nv — the RTU server and client over an in-memory
+// line: the CRC, the framing, the two timers, every function code's
+// request and reply, the exceptions, and round trips between the
+// package's two clients and its server.
+//
+// The line is `Loop`: what the client sends is fed to a server held in
+// a module-level `var` as it arrives, on a clock the test owns, and the
+// server's reply is queued for the client to take.  `pause_us` moves
+// the clock, so the silence that ends a frame and the client's timeout
+// are both measured here without a real clock.  The registers behind
+// the server are `Bench`, an implementation of `MbRegisters` over
+// module-level storage.
+
+use std.test
+use std.bytes
+use mbpdu
+use mbrtu
+use mbmap
+use mbcrc
+use mbclient
+use mbserial
+use mberr
+
+// ── The registers ────────────────────────────────────────────────────
+
+var t_coils: Vec[u8; 32]    = Vec.new()
+var t_holding: Vec[u16; 64] = Vec.new()
+var t_busy: Bool            = false
+
+@value
+struct Bench
+    id: Int
+
+impl MbRegisters[hw, mutate] for Bench
+    fn mb_accept(self, q: MbReq) -> Int [hw, mutate]
+        if t_busy and mbmap.busy_refuses(q)
+            return mbpdu.MB_EX_SERVER_BUSY
+        0
+
+    fn mb_bit(self, space: Int, address: Int) -> Bool [hw, mutate]
+        if space == mbmap.MB_SPACE_COIL
+            return t_coils[address] != (0 as u8)
+        address % 3 == 0
+
+    fn mb_reg(self, space: Int, address: Int) -> Int [hw, mutate]
+        if space == mbmap.MB_SPACE_HOLDING
+            return t_holding[address] as Int
+        0x4000 + address
+
+    fn mb_set_bit(self, address: Int, on: Bool) -> Int [hw, mutate]
+        if address == 31
+            return mbpdu.MB_EX_SERVER_FAILURE
+        if on
+            t_coils[address] = 1 as u8
+        else
+            t_coils[address] = 0 as u8
+        0
+
+    fn mb_set_reg(self, address: Int, value: Int) -> Int [hw, mutate]
+        if value == 0xDEAD
+            return mbpdu.MB_EX_ILLEGAL_DATA_VALUE
+        if address == 63
+            return mbpdu.MB_EX_SERVER_FAILURE
+        t_holding[address] = value as u16
+        0
+
+// Coils 0 to 31, discrete inputs 0 to 15, holding registers 0 to 63,
+// input registers 100 to 109.
+fn bench_map() -> MbRegMap
+    mbmap.reg_map(0, 32, 0, 16, 0, 64, 100, 10)
+
+// ── The line ─────────────────────────────────────────────────────────
+
+var line_srv: MbServer   = mbserial.server(1, 115200, mbmap.reg_map(0, 32, 0, 16, 0, 64, 100, 10))
+var line_clock: Int      = 0
+var line_q: Vec[u8; 256] = Vec.new()
+var line_qi: Int         = 0
+// When true the server hears nothing, for a client's timeout.
+var line_deaf: Bool = false
+// When at least 0, the reply byte at that index is flipped on its way
+// back, for a client's CRC check.
+var line_flip: Int = -1
+
+// Answers a frame the server has finished and queues its reply.
+fn line_answer() [hw, mutate]
+    if mbserial.answer(var line_srv, Bench { id: 0 }) > 0
+        line_q.clear()
+        line_qi = 0
+        for i in 0..line_srv.reply_len()
+            var b = line_srv.reply_byte(i)
+            if i == line_flip
+                b = b ^ 0x5A
+            let _ = line_q.push(b as u8)
+
+@value
+struct Loop
+    id: Int
+
+impl MbPort[hw, mutate] for Loop
+    fn take_byte(self) -> Int [hw, mutate]
+        if line_qi >= line_q.len()
+            return -1
+        let b = line_q[line_qi] as Int
+        line_qi = line_qi + 1
+        line_clock = line_clock + 87
+        b
+
+    fn put_byte(self, b: Int) [hw, mutate]
+        line_clock = line_clock + 87
+        if line_deaf
+            return
+        if mbserial.feed(var line_srv, b, line_clock)
+            line_answer()
+
+    fn now_us(self) -> Int [hw, mutate]
+        line_clock
+
+    fn pause_us(self, us: Int) [hw, mutate]
+        line_clock = line_clock + us
+        if mbserial.idle(var line_srv, line_clock)
+            line_answer()
+
+// A fresh line, server and registers.
+fn reset_line() [mutate]
+    line_srv = mbserial.server(1, 115200, bench_map())
+    line_clock = 1000000
+    line_q.clear()
+    line_qi = 0
+    line_deaf = false
+    line_flip = -1
+    t_busy = false
+    t_coils.clear()
+    t_holding.clear()
+    for _i in 0..32
+        let _c = t_coils.push(0 as u8)
+    for j in 0..64
+        let _h = t_holding.push(j as u16)
+
+// Feeds a whole frame, the bytes `body` and its CRC, `gap_us` apart,
+// straight into the line's server.  Answers whether the last byte
+// completed a counted frame.
+fn feed_frame(body: [Int], gap_us: Int) -> Bool [mutate]
+    var crc = mbcrc.crc16_start()
+    var done = false
+    for b in body
+        crc = mbcrc.crc16_step(crc, b)
+        line_clock = line_clock + gap_us
+        done = mbserial.feed(var line_srv, b, line_clock)
+    line_clock = line_clock + gap_us
+    done = mbserial.feed(var line_srv, mbrtu.crc_low_byte(crc), line_clock)
+    line_clock = line_clock + gap_us
+    mbserial.feed(var line_srv, mbrtu.crc_high_byte(crc), line_clock)
+
+// The reply waiting in the line's server, as a list.
+fn reply() -> [Int] [mutate]
+    var out: [Int] = []
+    for i in 0..line_srv.reply_len()
+        list.push(out, line_srv.reply_byte(i))
+    out
+
+// The CRC-16/MODBUS of a list of byte values, bit by bit, as Serial
+// Line v1.02 § 6.2.2 defines it: the reference the table is checked
+// against.
+fn crc_bitwise(xs: [Int]) -> Int
+    var c = 0xFFFF
+    for x in xs
+        c = c ^ x
+        for _k in 0..8
+            if (c & 1) == 1
+                c = (c >> 1) ^ 0xA001
+            else
+                c = c >> 1
+    c
+
+// ── The CRC ──────────────────────────────────────────────────────────
+
+@test
+fn test_the_crc_has_the_published_check_value() [io]
+    test.assert_eq(mbcrc.crc16(bytes.from_str("123456789")), 0x4B37)
+    var s = mbcrc.crc16_start()
+    for c in [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39]
+        s = mbcrc.crc16_step(s, c)
+    test.assert_eq(mbcrc.crc16_finish(s), 0x4B37)
+
+@test
+fn test_the_table_agrees_with_the_bitwise_definition_for_every_byte() [io]
+    for b in 0..256
+        test.assert_eq(mbcrc.crc16_step(0xFFFF, b), crc_bitwise([b]))
+
+@test
+fn test_a_read_request_carries_the_specifications_crc() [io]
+    test.case("01 03 00 00 00 0A, read ten holding registers from unit 1, ends C5 CD")
+    var s = mbcrc.crc16_start()
+    for c in [0x01, 0x03, 0x00, 0x00, 0x00, 0x0A]
+        s = mbcrc.crc16_step(s, c)
+    test.assert_eq(mbrtu.crc_low_byte(s), 0xC5)
+    test.assert_eq(mbrtu.crc_high_byte(s), 0xCD)
+    test.case("and a frame folded with its own two CRC bytes, low first, folds to 0")
+    s = mbcrc.crc16_step(mbcrc.crc16_step(s, 0xC5), 0xCD)
+    test.assert_eq(s, 0)
+
+// ── Framing and the two timers ───────────────────────────────────────
+
+@test
+fn test_a_read_request_is_counted_and_answered_at_its_eighth_byte() [io, hw, mutate]
+    reset_line()
+    test.assert(feed_frame([1, 3, 0, 2, 0, 3], 87))
+    test.assert(mbserial.answer(var line_srv, Bench { id: 0 }) > 0)
+    test.case("unit 1, function 3, six bytes, registers 2, 3 and 4 hold their addresses")
+    let r = reply()
+    test.assert_eq(list.len(r), 11)
+    test.assert_eq(r[0], 1)
+    test.assert_eq(r[1], 3)
+    test.assert_eq(r[2], 6)
+    test.assert_eq(r[3] * 256 + r[4], 2)
+    test.assert_eq(r[7] * 256 + r[8], 4)
+    test.assert_eq(crc_bitwise([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]]),
+                   r[9] + 256 * r[10])
+
+@test
+fn test_a_multiple_write_is_counted_from_its_byte_count() [io, hw, mutate]
+    reset_line()
+    test.case("nine bytes plus the byte count at offset 6: 13 for two registers")
+    test.assert(feed_frame([1, 16, 0, 10, 0, 2, 4, 0x12, 0x34, 0x56, 0x78], 87))
+    test.assert(mbserial.answer(var line_srv, Bench { id: 0 }) > 0)
+    test.assert_eq(t_holding[10] as Int, 0x1234)
+    test.assert_eq(t_holding[11] as Int, 0x5678)
+    test.assert_eq(line_srv.reply_len(), 8)
+
+@test
+fn test_a_partial_frame_ends_at_the_silence_and_is_dropped() [io, hw, mutate]
+    reset_line()
+    test.case("3.5 characters at 115200 baud is the fixed 1750 microseconds")
+    let _a = mbserial.feed(var line_srv, 1, line_clock)
+    let _b = mbserial.feed(var line_srv, 3, line_clock + 87)
+    test.assert(mbserial.idle(var line_srv, line_clock + 87 + 1749) == false)
+    test.assert(mbserial.idle(var line_srv, line_clock + 87 + 1750) == false)
+    test.assert_eq(line_srv.dropped_count(), 1)
+    test.case("and a byte after the silence starts a new frame, which completes")
+    line_clock = line_clock + 5000
+    test.assert(feed_frame([1, 3, 0, 0, 0, 1], 87))
+    test.assert(mbserial.answer(var line_srv, Bench { id: 0 }) > 0)
+
+@test
+fn test_a_byte_after_the_silence_starts_a_new_frame_without_idle() [io, hw, mutate]
+    reset_line()
+    let _a = mbserial.feed(var line_srv, 1, line_clock)
+    let _b = mbserial.feed(var line_srv, 3, line_clock + 87)
+    line_clock = line_clock + 87 + 2000
+    test.assert(feed_frame([1, 3, 0, 0, 0, 1], 87))
+    test.assert_eq(line_srv.dropped_count(), 1)
+    test.assert(mbserial.answer(var line_srv, Bench { id: 0 }) > 0)
+
+@test
+fn test_a_gap_longer_than_one_and_a_half_characters_breaks_the_frame() [io, hw, mutate]
+    reset_line()
+    test.case("750 microseconds at 115200 baud: a frame with a hole in it is dropped whole")
+    test.assert(feed_frame([1, 3, 0, 0, 0, 1], 800))
+    test.assert_eq(mbserial.answer(var line_srv, Bench { id: 0 }), 0)
+    test.assert_eq(line_srv.dropped_count(), 1)
+    test.case("and 700 microseconds is not a hole")
+    line_clock = line_clock + 5000
+    test.assert(feed_frame([1, 3, 0, 0, 0, 1], 700))
+    test.assert(mbserial.answer(var line_srv, Bench { id: 0 }) > 0)
+
+@test
+fn test_a_function_the_package_does_not_implement_ends_at_the_silence() [io, hw, mutate]
+    reset_line()
+    test.case("function 7 has no counted length, so the silence ends it, and the answer is exception 1")
+    test.assert(feed_frame([1, 7], 87) == false)
+    test.assert(mbserial.idle(var line_srv, line_clock + 1000) == false)
+    test.assert(mbserial.idle(var line_srv, line_clock + 1750))
+    test.assert(mbserial.answer(var line_srv, Bench { id: 0 }) > 0)
+    let r = reply()
+    test.assert_eq(r[1], 0x87)
+    test.assert_eq(r[2], mbpdu.MB_EX_ILLEGAL_FUNCTION)
+
+@test
+fn test_a_bad_crc_another_unit_and_a_broadcast_get_no_reply() [io, hw, mutate]
+    reset_line()
+    let _a = mbserial.feed(var line_srv, 1, line_clock)
+    for b in [3, 0, 0, 0, 1, 0x00, 0x00]
+        line_clock = line_clock + 87
+        let _x = mbserial.feed(var line_srv, b, line_clock)
+    test.assert_eq(mbserial.answer(var line_srv, Bench { id: 0 }), 0)
+    test.assert_eq(line_srv.crc_error_count(), 1)
+
+    line_clock = line_clock + 5000
+    test.assert(feed_frame([2, 3, 0, 0, 0, 1], 87))
+    test.assert_eq(mbserial.answer(var line_srv, Bench { id: 0 }), 0)
+    test.assert_eq(line_srv.other_unit_count(), 1)
+
+    test.case("a broadcast is acted on and answered with nothing")
+    line_clock = line_clock + 5000
+    test.assert(feed_frame([0, 6, 0, 9, 0x0B, 0xB8], 87))
+    test.assert_eq(mbserial.answer(var line_srv, Bench { id: 0 }), 0)
+    test.assert_eq(t_holding[9] as Int, 3000)
+    test.assert_eq(line_srv.broadcast_count(), 1)
+
+@test
+fn test_a_short_frame_is_dropped() [io, hw, mutate]
+    reset_line()
+    let _a = mbserial.feed(var line_srv, 1, line_clock)
+    let _b = mbserial.feed(var line_srv, 3, line_clock + 87)
+    let _c = mbserial.feed(var line_srv, 0, line_clock + 174)
+    test.assert(mbserial.idle(var line_srv, line_clock + 5000) == false)
+    test.assert_eq(line_srv.dropped_count(), 1)
+
+// ── Every function code, client to server ────────────────────────────
+
+fn master() -> MbMaster
+    mbserial.master(115200, 100000)
+
+@test
+fn test_read_holding_registers_round_trip() [io, hw, mutate]
+    reset_line()
+    var m = master()
+    mbserial.begin(var m, 1, mbpdu.read_req(mbpdu.MB_FC_READ_HOLDING, 5, 3))
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_OK)
+    test.assert_eq(mbserial.reply_reg(var m, 0), 5)
+    test.assert_eq(mbserial.reply_reg(var m, 2), 7)
+    test.assert_eq(mbserial.reply_reg(var m, 3), 0 - 1)
+    test.assert_eq(mbserial.reply_exception(var m), 0)
+
+@test
+fn test_read_input_registers_round_trip() [io, hw, mutate]
+    reset_line()
+    var m = master()
+    mbserial.begin(var m, 1, mbpdu.read_req(mbpdu.MB_FC_READ_INPUT, 100, 10))
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_OK)
+    test.assert_eq(mbserial.reply_reg(var m, 0), 0x4000 + 100)
+    test.assert_eq(mbserial.reply_reg(var m, 9), 0x4000 + 109)
+
+@test
+fn test_read_coils_and_discrete_inputs_round_trip() [io, hw, mutate]
+    reset_line()
+    t_coils[0] = 1 as u8
+    t_coils[9] = 1 as u8
+    var m = master()
+    mbserial.begin(var m, 1, mbpdu.read_req(mbpdu.MB_FC_READ_COILS, 0, 10))
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_OK)
+    test.assert(mbserial.reply_bit(var m, 0))
+    test.assert(mbserial.reply_bit(var m, 1) == false)
+    test.assert(mbserial.reply_bit(var m, 9))
+    mbserial.begin(var m, 1, mbpdu.read_req(mbpdu.MB_FC_READ_DISCRETE_INPUTS, 0, 16))
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_OK)
+    test.assert(mbserial.reply_bit(var m, 3))
+    test.assert(mbserial.reply_bit(var m, 4) == false)
+    test.assert(mbserial.reply_bit(var m, 15))
+
+@test
+fn test_write_single_coil_and_register_round_trip() [io, hw, mutate]
+    reset_line()
+    var m = master()
+    mbserial.begin(var m, 1, mbpdu.write_single_req(mbpdu.MB_FC_WRITE_SINGLE_COIL, 7, mbpdu.MB_COIL_ON))
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_OK)
+    test.assert_eq(t_coils[7] as Int, 1)
+    mbserial.begin(var m, 1, mbpdu.write_single_req(mbpdu.MB_FC_WRITE_SINGLE_HOLDING, 20, 0xBEEF))
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_OK)
+    test.assert_eq(t_holding[20] as Int, 0xBEEF)
+
+@test
+fn test_write_multiple_coils_and_registers_round_trip() [io, hw, mutate]
+    reset_line()
+    var m = master()
+    mbserial.begin(var m, 1, mbpdu.write_multiple_req(mbpdu.MB_FC_WRITE_MULTIPLE_COILS, 4, 10))
+    mbserial.add_bits(var m, 0x05)
+    mbserial.add_bits(var m, 0x02)
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_OK)
+    test.assert_eq(t_coils[4] as Int, 1)
+    test.assert_eq(t_coils[5] as Int, 0)
+    test.assert_eq(t_coils[6] as Int, 1)
+    test.assert_eq(t_coils[13] as Int, 1)
+    mbserial.begin(var m, 1, mbpdu.write_multiple_req(mbpdu.MB_FC_WRITE_MULTIPLE_HOLDING, 30, 3))
+    mbserial.add_reg(var m, 1)
+    mbserial.add_reg(var m, 2)
+    mbserial.add_reg(var m, 0xFFFF)
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_OK)
+    test.assert_eq(t_holding[32] as Int, 0xFFFF)
+
+@test
+fn test_function_twenty_three_writes_before_it_reads() [io, hw, mutate]
+    test.case("Application Protocol v1.1b3 § 6.17: the write is performed before the read")
+    reset_line()
+    var m = master()
+    mbserial.begin(var m, 1, mbpdu.read_write_req(40, 3, 41, 1))
+    mbserial.add_reg(var m, 0x0777)
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_OK)
+    test.assert_eq(mbserial.reply_reg(var m, 0), 40)
+    test.assert_eq(mbserial.reply_reg(var m, 1), 0x0777)
+    test.assert_eq(mbserial.reply_reg(var m, 2), 42)
+
+// ── Exceptions are replies ───────────────────────────────────────────
+
+fn exception_of(q: MbReq) -> Int [hw, mutate]
+    var m = master()
+    mbserial.begin(var m, 1, q)
+    let rc = mbserial.exchange(var m, Loop { id: 0 })
+    if rc != mbserial.MB_OK
+        return 0 - rc
+    mbserial.reply_exception(var m)
+
+@test
+fn test_each_exception_is_answered_and_is_not_a_fault() [io, hw, mutate]
+    reset_line()
+    test.case("2: the range runs off the map")
+    test.assert_eq(exception_of(mbpdu.read_req(mbpdu.MB_FC_READ_HOLDING, 60, 10)), 2)
+    test.case("2: input registers start at 100, so address 0 is not in the map")
+    test.assert_eq(exception_of(mbpdu.read_req(mbpdu.MB_FC_READ_INPUT, 0, 1)), 2)
+    test.case("3: a value the program refuses")
+    test.assert_eq(exception_of(mbpdu.write_single_req(6, 1, 0xDEAD)), 3)
+    test.case("4: a register the program fails")
+    test.assert_eq(exception_of(mbpdu.write_single_req(6, 63, 1)), 4)
+    test.case("6: a busy device refuses a write and still answers a read")
+    t_busy = true
+    test.assert_eq(exception_of(mbpdu.write_single_req(6, 1, 2)), 6)
+    test.assert_eq(exception_of(mbpdu.read_req(3, 0, 1)), 0)
+
+@test
+fn test_a_device_without_a_space_answers_exception_one() [io, hw, mutate]
+    reset_line()
+    line_srv = mbserial.server(1, 115200, mbmap.holding_only(0, 64))
+    test.assert_eq(exception_of(mbpdu.read_req(mbpdu.MB_FC_READ_COILS, 0, 1)), 1)
+
+@test
+fn test_a_multiple_write_whose_byte_count_disagrees_answers_exception_three() [io, hw, mutate]
+    reset_line()
+    test.case("two registers carry four bytes; a byte count of 3 is counted to its own end and refused")
+    test.assert(feed_frame([1, 16, 0, 10, 0, 2, 3, 0x12, 0x34, 0x56], 87))
+    test.assert(mbserial.answer(var line_srv, Bench { id: 0 }) > 0)
+    test.assert_eq(reply()[2], mbpdu.MB_EX_ILLEGAL_DATA_VALUE)
+
+// ── The client's faults ──────────────────────────────────────────────
+
+@test
+fn test_a_silent_server_is_a_timeout() [io, hw, mutate]
+    reset_line()
+    line_deaf = true
+    var m = master()
+    mbserial.begin(var m, 1, mbpdu.read_req(3, 0, 1))
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_FAULT_TIMEOUT)
+    test.assert(mberr.is_retryable(mbserial.fault_error(mbserial.MB_FAULT_TIMEOUT, var m)))
+    test.assert_eq(m.fault_count(), 1)
+
+@test
+fn test_a_damaged_reply_is_a_crc_fault() [io, hw, mutate]
+    reset_line()
+    line_flip = 4
+    var m = master()
+    mbserial.begin(var m, 1, mbpdu.read_req(3, 0, 2))
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_FAULT_CRC)
+
+@test
+fn test_a_request_past_its_limit_is_refused_before_it_is_sent() [io, hw, mutate]
+    reset_line()
+    var m = master()
+    mbserial.begin(var m, 1, mbpdu.read_req(3, 0, 126))
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_FAULT_REQUEST)
+    test.case("and a multiple write whose data does not fill its count")
+    mbserial.begin(var m, 1, mbpdu.write_multiple_req(16, 0, 2))
+    mbserial.add_reg(var m, 1)
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_FAULT_REQUEST)
+
+@test
+fn test_a_broadcast_is_sent_and_nobody_answers() [io, hw, mutate]
+    reset_line()
+    var m = master()
+    mbserial.begin(var m, 0, mbpdu.write_single_req(6, 3, 42))
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_OK)
+    test.assert_eq(t_holding[3] as Int, 42)
+    test.assert_eq(line_q.len() - line_qi, 0)
+
+@test
+fn test_a_thousand_round_trips_keep_their_counts() [io, hw, mutate]
+    reset_line()
+    var m = master()
+    for i in 0..1000
+        let a = i % 60
+        mbserial.begin(var m, 1, mbpdu.write_single_req(6, a, i))
+        test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_OK)
+        mbserial.begin(var m, 1, mbpdu.read_req(3, a, 1))
+        test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_OK)
+        test.assert_eq(mbserial.reply_reg(var m, 0), i)
+    test.assert_eq(m.answer_count(), 2000)
+    test.assert_eq(line_srv.answered_count(), 2000)
+    test.assert_eq(line_srv.crc_error_count(), 0)
+
+// ── The Bytes client over the same server ────────────────────────────
+
+// `MbTransport` over the line: a frame goes to the server whole and the
+// reply comes back in the pieces asked for.
+@value
+struct LoopTransport
+    id: Int
+
+impl MbTransport[hw, mutate] for LoopTransport
+    fn mb_send(self, frame: Bytes) -> ?MbError [hw, mutate]
+        for i in 0..bytes.len(frame)
+            line_clock = line_clock + 87
+            if mbserial.feed(var line_srv, bytes.byte_at(frame, i) ?? 0, line_clock)
+                line_answer()
+        None
+
+    fn mb_recv(self, max: Int) -> Result<Bytes, MbError> [hw, mutate]
+        var out = bytes.zeros(0)
+        for _i in 0..max
+            if line_qi < line_q.len()
+                out = out + bytes.u8(line_q[line_qi] as Int)
+                line_qi = line_qi + 1
+        Ok(out)
+
+    fn mb_close(self) -> ?MbError [hw, mutate]
+        None
+
+    fn mb_is_open(self) -> Bool
+        true
+
+// The CRC of a request frame the Bytes client sends: the address and
+// the protocol data unit.
+fn request_crc(address: Int, q: MbReq, data: Bytes) -> Int
+    var s = mbcrc.crc16_step(mbcrc.crc16_start(), address)
+    for i in 0..mbpdu.req_header_len(q)
+        s = mbcrc.crc16_step(s, mbpdu.req_byte(q, i))
+    mbcrc.crc16_update(s, data)
+
+@test
+fn test_the_bytes_client_and_the_device_server_agree() [io, hw, mutate]
+    test.case("mbclient.exchange_rtu builds its frames from mbpdu and checks replies with mbcrc; mbserial builds and checks its own")
+    reset_line()
+    let o = mbclient.default_options()
+    let q = mbpdu.read_req(mbpdu.MB_FC_READ_HOLDING, 10, 4)
+    let none = bytes.zeros(0)
+    match mbclient.exchange_rtu(LoopTransport { id: 0 }, o, 1, q, none, request_crc(1, q, none))
+        Ok(d)  =>
+            test.assert_eq(bytes.len(d), 8)
+            test.assert_eq(mbmap.reg_at(d, 0), 10)
+            test.assert_eq(mbmap.reg_at(d, 3), 13)
+        Err(e) => test.fail(e.message())
+
+    let w = mbpdu.write_multiple_req(mbpdu.MB_FC_WRITE_MULTIPLE_HOLDING, 50, 2)
+    let data = bytes.u16_be(0xA1B2) + bytes.u16_be(0xC3D4)
+    match mbclient.exchange_rtu(LoopTransport { id: 0 }, o, 1, w, data, request_crc(1, w, data))
+        Ok(_)  => test.assert_eq(t_holding[51] as Int, 0xC3D4)
+        Err(e) => test.fail(e.message())
+
+    test.case("an exception comes back as an answer, not an error")
+    let bad = mbpdu.read_req(mbpdu.MB_FC_READ_HOLDING, 62, 4)
+    match mbclient.exchange_rtu(LoopTransport { id: 0 }, o, 1, bad, none, request_crc(1, bad, none))
+        Ok(d)  => test.assert_eq(bytes.len(d), 0)
+        Err(e) => test.fail(e.message())
+
+    test.case("and a wrong CRC from the caller is a frame the server drops, so the client times out")
+    match mbclient.exchange_rtu(LoopTransport { id: 0 }, mbclient.options(10, 0, 1, 1, 0, 1), 1, q,
+                                none, 0x1234)
+        Ok(_)  => test.fail("a reply to a frame with a bad CRC")
+        Err(e) => test.assert(mberr.is_retryable(e))
+
+// ── The server's own loop ────────────────────────────────────────────
+
+// A line seen from the server's side: what the test queues in `in_q`
+// is what the server reads, and what the server sends lands in
+// `out_q`.
+var in_q: Vec[u8; 256]  = Vec.new()
+var in_at: Int          = 0
+var out_q: Vec[u8; 256] = Vec.new()
+
+@value
+struct ServerSide
+    id: Int
+
+impl MbPort[hw, mutate] for ServerSide
+    fn take_byte(self) -> Int [hw, mutate]
+        if in_at >= in_q.len()
+            return -1
+        let b = in_q[in_at] as Int
+        in_at = in_at + 1
+        line_clock = line_clock + 87
+        b
+
+    fn put_byte(self, b: Int) [hw, mutate]
+        let _ = out_q.push(b as u8)
+
+    fn now_us(self) -> Int [hw, mutate]
+        line_clock
+
+    fn pause_us(self, us: Int) [hw, mutate]
+        line_clock = line_clock + us
+
+// Queues `body` and its CRC for the server to read.
+fn queue_frame(body: [Int]) [mutate]
+    var crc = mbcrc.crc16_start()
+    for b in body
+        crc = mbcrc.crc16_step(crc, b)
+        let _ = in_q.push(b as u8)
+    let _l = in_q.push(mbrtu.crc_low_byte(crc) as u8)
+    let _h = in_q.push(mbrtu.crc_high_byte(crc) as u8)
+
+// One pass of a server's loop over `ServerSide`: receive, answer,
+// send.  Answers 1 when a reply was sent.
+fn serve_pass(budget: Int) -> Int [hw, mutate]
+    if mbserial.receive(var line_srv, ServerSide { id: 0 }, budget)
+        if mbserial.answer(var line_srv, Bench { id: 0 }) > 0
+            mbserial.send(var line_srv, ServerSide { id: 0 })
+            return 1
+    0
+
+@test
+fn test_receive_answer_and_send_make_a_servers_loop() [io, hw, mutate]
+    reset_line()
+    in_q.clear()
+    in_at = 0
+    out_q.clear()
+    queue_frame([1, 3, 0, 1, 0, 1])
+    queue_frame([1, 6, 0, 2, 0, 9])
+    test.case("receive stops at the end of the first frame, and the reply is seven bytes")
+    test.assert_eq(serve_pass(64), 1)
+    test.assert_eq(in_at, 8)
+    test.assert_eq(out_q.len(), 7)
+    test.assert_eq(out_q[4] as Int, 1)
+    test.case("a budget of four bytes reads half the second frame and answers nothing")
+    test.assert_eq(serve_pass(4), 0)
+    test.assert_eq(serve_pass(64), 1)
+    test.assert_eq(t_holding[2] as Int, 9)
+    test.assert_eq(out_q.len(), 15)
+    test.case("a quiet line pauses one step and answers nothing")
+    test.assert_eq(serve_pass(64), 0)
+    test.case("and a frame the silence ends is answered by the pass that sees the silence")
+    in_q.clear()
+    in_at = 0
+    queue_frame([1, 7])
+    test.assert_eq(serve_pass(64), 0)
+    for _k in 0..40
+        let _p = serve_pass(64)
+    test.assert_eq(out_q[16] as Int, 0x87)
+    test.assert_eq(line_srv.exception_count(), 1)
+
+@test
+fn test_a_fast_line_keeps_a_ten_microsecond_step() [io]
+    let s = mbserial.server(1, 1000000, bench_map())
+    test.assert_eq(s.step_us, 10)
+    let m = mbserial.master(1000000, 1000)
+    test.assert_eq(m.step_us, 10)
+
+@test
+fn test_a_frame_longer_than_256_bytes_is_broken() [io, hw, mutate]
+    reset_line()
+    for i in 0..257
+        let _ = mbserial.feed(var line_srv, 0x41, line_clock + i)
+    test.assert(mbserial.idle(var line_srv, line_clock + 10000))
+    test.assert_eq(mbserial.answer(var line_srv, Bench { id: 0 }), 0)
+    test.assert_eq(line_srv.dropped_count(), 1)
+    test.assert_eq(line_srv.reply_byte(0 - 1), 0 - 1)
+
+@test
+fn test_a_function_twenty_three_frame_cut_short_answers_exception_three() [io, hw, mutate]
+    reset_line()
+    test.assert(feed_frame([1, 23, 0, 0, 0, 1, 0, 0], 87) == false)
+    test.assert(mbserial.idle(var line_srv, line_clock + 5000))
+    test.assert(mbserial.answer(var line_srv, Bench { id: 0 }) > 0)
+    test.assert_eq(reply()[2], mbpdu.MB_EX_ILLEGAL_DATA_VALUE)
+
+@test
+fn test_a_setter_refusal_stops_each_kind_of_write() [io, hw, mutate]
+    reset_line()
+    test.assert_eq(exception_of(mbpdu.write_single_req(5, 31, mbpdu.MB_COIL_ON)), 4)
+    var m = master()
+    mbserial.begin(var m, 1, mbpdu.write_multiple_req(15, 30, 2))
+    mbserial.add_bits(var m, 3)
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_OK)
+    test.assert_eq(mbserial.reply_exception(var m), 4)
+    test.assert_eq(m.exception_count(), 1)
+    mbserial.begin(var m, 1, mbpdu.write_multiple_req(16, 0, 2))
+    mbserial.add_reg(var m, 1)
+    mbserial.add_reg(var m, 0xDEAD)
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_OK)
+    test.assert_eq(mbserial.reply_exception(var m), 3)
+    mbserial.begin(var m, 1, mbpdu.read_write_req(0, 1, 0, 1))
+    mbserial.add_reg(var m, 0xDEAD)
+    test.assert_eq(mbserial.exchange(var m, Loop { id: 0 }), mbserial.MB_OK)
+    test.assert_eq(mbserial.reply_exception(var m), 3)
+    test.assert(mbserial.reply_bit(var m, 0) == false)
+    test.assert_eq(mbserial.reply_reg(var m, 0), 0 - 1)
+
+// ── Replies the client must not believe ──────────────────────────────
+
+var canned: Vec[u8; 300] = Vec.new()
+var canned_at: Int       = 0
+// The reply is on the line only once the request has been sent, so the
+// client's flush of late bytes before it sends finds nothing.
+var canned_armed: Bool = false
+
+@value
+struct Canned
+    id: Int
+
+impl MbPort[hw, mutate] for Canned
+    fn take_byte(self) -> Int [hw, mutate]
+        if not canned_armed or canned_at >= canned.len()
+            return -1
+        let b = canned[canned_at] as Int
+        canned_at = canned_at + 1
+        b
+
+    fn put_byte(self, b: Int) [hw, mutate]
+        canned_armed = true
+        line_clock = line_clock + 87
+
+    fn now_us(self) -> Int [hw, mutate]
+        line_clock
+
+    fn pause_us(self, us: Int) [hw, mutate]
+        line_clock = line_clock + us
+
+// The fault a read of one holding register from unit 1 answers when
+// the reply is `body` and its CRC.
+fn canned_fault(q: MbReq, body: [Int]) -> Int [hw, mutate]
+    canned.clear()
+    canned_at = 0
+    canned_armed = false
+    var crc = mbcrc.crc16_start()
+    for b in body
+        crc = mbcrc.crc16_step(crc, b)
+        let _ = canned.push(b as u8)
+    let _l = canned.push(mbrtu.crc_low_byte(crc) as u8)
+    let _h = canned.push(mbrtu.crc_high_byte(crc) as u8)
+    var m = master()
+    mbserial.begin(var m, 1, q)
+    mbserial.exchange(var m, Canned { id: 0 })
+
+@test
+fn test_each_reply_the_client_refuses() [io, hw, mutate]
+    reset_line()
+    let rd = mbpdu.read_req(3, 0, 1)
+    test.assert_eq(canned_fault(rd, [1, 3, 2, 0, 5]), mbserial.MB_OK)
+    test.assert_eq(canned_fault(rd, [2, 3, 2, 0, 5]), mbserial.MB_FAULT_UNIT)
+    test.assert_eq(canned_fault(rd, [1, 4, 2, 0, 5]), mbserial.MB_FAULT_FUNCTION)
+    test.assert_eq(canned_fault(rd, [1, 3, 4, 0, 5, 0, 6]), mbserial.MB_FAULT_BYTE_COUNT)
+    test.assert_eq(canned_fault(rd, [1, 9, 2, 0, 5]), mbserial.MB_FAULT_FUNCTION)
+    let wr = mbpdu.write_single_req(6, 1, 2)
+    test.assert_eq(canned_fault(wr, [1, 6, 0, 1, 0, 3]), mbserial.MB_FAULT_BYTE_COUNT)
+    test.case("a byte count of 255 claims more than a frame holds")
+    var big: [Int] = [1, 3, 255]
+    for _i in 0..255
+        list.push(big, 0)
+    test.assert_eq(canned_fault(mbpdu.read_req(3, 0, 125), big), mbserial.MB_FAULT_TOO_LONG)
+    var fresh = master()
+    test.assert_eq(mbserial.reply_exception(var fresh), 0)
+
+@test
+fn test_every_fault_has_an_error() [io]
+    var m = master()
+    mbserial.begin(var m, 1, mbpdu.read_req(3, 0, 1))
+    for f in [mbserial.MB_FAULT_CRC, mbserial.MB_FAULT_UNIT, mbserial.MB_FAULT_FUNCTION,
+              mbserial.MB_FAULT_BYTE_COUNT, mbserial.MB_FAULT_REQUEST, mbserial.MB_FAULT_TOO_LONG]
+        test.assert(str.len(mbserial.fault_error(f, var m).message()) > 0)
+    test.assert(mberr.is_retryable(mbserial.fault_error(mbserial.MB_FAULT_CRC, var m)))
+    test.assert(mberr.is_local(mbserial.fault_error(mbserial.MB_FAULT_REQUEST, var m)))

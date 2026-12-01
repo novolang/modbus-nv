@@ -1,34 +1,31 @@
-// mbclient.nv — the client: a socket, a clock, and a retry policy.
+// mbclient.nv — the client on a host: a socket, a clock, and a retry
+// policy.
 //
-// THE ONE MODULE IN THIS PACKAGE THAT PERFORMS, and the manifest names
-// it in `host_modules` for that reason.  Its rows are `[net]` for the
-// socket and `[time]` for the deadline a request timeout needs.  An
-// RTU client over a serial port is NOT here: a serial port is the
-// caller's transport and `MbTransport[e]` is how it arrives, so this
-// module is Modbus TCP and the pieces every client needs whatever it
-// speaks over.
+// This is the module that performs, `[net]` for the socket and `[time]`
+// for the deadlines, and the manifest names it in `host_modules`.
+// `connect` opens a Modbus TCP connection; the nine request functions
+// send one request and answer the reply's data.  `exchange` and
+// `exchange_rtu` send the same requests over any transport that
+// implements `MbTransport[e]`, framed for TCP or for RTU.
 //
-// A POLL LOOP IS WHAT A MODBUS CLIENT ACTUALLY IS.  Almost nothing
-// reads a Modbus device once: a client polls a fixed set of ranges on
-// a fixed interval, forever, over a link that drops.  So the interesting
-// parts are not `read_holding` — they are what happens when a device
-// does not answer, how many reads a poll interval can fit, and when to
-// stop retrying an address that will never exist.  `MbOptions` is
-// those decisions as a value, and `mbrtu.reply_timeout_us` is where
-// the timeout comes from rather than a number somebody picked.
+// An exception is not an error here either.  A request that the server
+// refused answers its (empty) data, and `last_response` carries the
+// exception code.  `MbOptions` holds the retry policy: a transport
+// fault that `mberr.is_retryable` allows is retried after a doubling
+// backoff, and an exception only when `mbpdu.exception_is_transient`
+// says the device asked to be asked again.
 //
-// AN EXCEPTION IS NOT AN ERROR HERE EITHER.  Every request function
-// answers the response's bytes and the caller reads
-// `mbpdu.rsp_is_exception` — because a `Result` whose error is an
-// exception makes retrying a permanent refusal the natural thing to
-// write, which is the bug this package exists to make hard.
+// The rest of the module is the arithmetic of a poll loop: how many
+// requests fit an interval on a serial line, and how a range larger
+// than a function code's limit splits into reads.
 
-use std.net
 use mbpdu
-use mbtcp
 use mbrtu
+use mbtcp
+use mbmap
 use mbcrc
 use mberr
+use std.bytes
 
 // ── The transport ────────────────────────────────────────────────────
 
@@ -36,7 +33,7 @@ use mberr
 //
 // `e` is the effect row the implementation supplies: `[net]` for a TCP
 // stream, `[io]` for a serial port, `[hw]` for a board's UART, and
-// NOTHING for a recorded conversation in a test.  That last row is why
+// nothing for a recorded conversation in a test.  That last row is why
 // the trait exists — most of a Modbus client is timing and retries,
 // and a transport that is a trait makes those tables rather than runs
 // against a device.
@@ -44,7 +41,7 @@ pub trait MbTransport[e]
     // Send a whole frame.  Framing is the caller's — `mbrtu` or
     // `mbtcp` built it — so a transport moves bytes and nothing else.
     fn mb_send(self, frame: Bytes) -> ?MbError [e]
-    // Take up to `max` bytes.  An EMPTY answer means nothing arrived
+    // Take up to `max` bytes.  An empty answer means nothing arrived
     // inside the transport's own timeout, which is different from a
     // closed link — and a transport that confused the two would make
     // every quiet device look like a dropped connection.
@@ -94,17 +91,14 @@ struct MbOptions
 // ```
 pub @tier(app)
 fn default_options() -> MbOptions []
-    // A second is the round trip plus a device's own processing on a
-    // LAN; the backoff table is the one the tests pin.
-    options(1000, 3, 100, 2000, 0, 0xFF)
+    options(1000, 3, 100, 2000, 0, mbtcp.MB_TCP_UNIT_NONE)
 
 // Build options.
 pub @tier(app)
 fn options(timeout_ms: Int, retries: Int, backoff_ms: Int, max_backoff_ms: Int, idle_close_ms: Int,
            unit: Int) -> MbOptions []
-    MbOptions { timeout_ms: timeout_ms, retries: retries,
-                backoff_ms: backoff_ms, max_backoff_ms: max_backoff_ms,
-                idle_close_ms: idle_close_ms, unit: unit }
+    MbOptions { timeout_ms: timeout_ms, retries: retries, backoff_ms: backoff_ms,
+                max_backoff_ms: max_backoff_ms, idle_close_ms: idle_close_ms, unit: unit }
 
 // The reply timeout.
 pub @tier(app)
@@ -130,11 +124,7 @@ fn unit(o: MbOptions) -> Int []
 // devices behind one gateway.
 pub @tier(app)
 fn with_unit(o: MbOptions, unit: Int) -> MbOptions []
-    // One field changes and the other five are carried over, so a
-    // caller never rebuilds a policy to address a second device.
-    MbOptions { timeout_ms: o.timeout_ms, retries: o.retries,
-                backoff_ms: o.backoff_ms, max_backoff_ms: o.max_backoff_ms,
-                idle_close_ms: o.idle_close_ms, unit: unit }
+    options(o.timeout_ms, o.retries, o.backoff_ms, o.max_backoff_ms, o.idle_close_ms, unit)
 
 // How long to wait before retry number `n`, in milliseconds.
 //
@@ -153,36 +143,26 @@ fn with_unit(o: MbOptions, unit: Int) -> MbOptions []
 // ```
 pub @tier(app)
 fn backoff_for(o: MbOptions, n: Int) -> Int []
-    // Doubling from the first value, stopped at the ceiling: a poll
-    // loop that backed off by the attempt number alone would sleep for
-    // days by its thirtieth failure.
-    var delay = backoff_ms(o)
-    let ceiling = o.max_backoff_ms
-    var i = 0
-    while i < n
-        if ceiling > 0 and delay >= ceiling
-            return ceiling
-        delay = delay * 2
-        i = i + 1
-    // The doubling can land past the ceiling rather than on it, which
-    // is the case the loop's own check misses.
-    if ceiling > 0 and delay > ceiling
-        return ceiling
-    delay
+    var b = o.backoff_ms
+    for _i in 0..n
+        if b >= o.max_backoff_ms
+            return o.max_backoff_ms
+        b = b * 2
+    if b > o.max_backoff_ms
+        return o.max_backoff_ms
+    b
 
 // Whether a failure at attempt `n` should be retried under these
 // options.
 //
-// BOTH conditions: the fault has to be retryable AND there have to be
+// Both conditions: the fault has to be retryable and there have to be
 // attempts left.  A client with either half missing either gives up on
 // a dropped packet or loops forever on a bad address.
 pub @tier(app)
 fn should_retry(o: MbOptions, e: MbError, n: Int) -> Bool []
-    // Both halves in one line, because a table of them is the test:
-    // what the line did is retryable, and there is an attempt left.
-    mberr.is_retryable(e) and n < retries(o)
+    mberr.is_retryable(e) and n < o.retries
 
-// Whether an EXCEPTION should be retried under these options.
+// Whether an exception should be retried under these options.
 //
 // A separate question from `should_retry`, deliberately: only
 // `MB_EX_ACKNOWLEDGE` and `MB_EX_SERVER_BUSY` are worth another
@@ -191,32 +171,34 @@ fn should_retry(o: MbOptions, e: MbError, n: Int) -> Bool []
 // retry path retries an illegal address until its operator notices.
 pub @tier(app)
 fn should_retry_exception(o: MbOptions, exception: Int, n: Int) -> Bool []
-    // The same attempt limit as the transport path, because a retry is
-    // a retry: only the reason it was worth making differs.
-    mbpdu.exception_is_transient(exception) and n < retries(o)
+    mbpdu.exception_is_transient(exception) and n < o.retries
 
 // ── The connection ───────────────────────────────────────────────────
 
 // An open Modbus TCP connection.
 //
-// The socket, the options, and the transaction counter — which has to
-// live somewhere and belongs with the connection, because it is the
-// connection that has several requests outstanding.
+// The socket, the options, the transaction counter and the header of
+// the last reply.  The counter and the reply change with every
+// request, so they are `var` fields and every request function takes
+// the connection as a `var` parameter: a struct is written only
+// through a `var` name (SPEC § 14), and a connection whose counter did
+// not move would send every request with one transaction identifier.
 //
-// THE OPTIONS ARE SIX FLAT FIELDS AND NOT AN `MbOptions`.  The struct
-// is a connection and the options are a policy, so they are kept
-// apart: `client_options` assembles one on demand, which costs a
-// caller one call and keeps `MbOptions` unboxed where it matters, in
-// the retry arithmetic a poll loop runs every turn.
+// The options are six flat fields and not an `MbOptions`, and so is
+// the last reply's header.  A boxed struct stores pointer-shaped
+// slots, so a `@value` struct cannot be one of its fields (E2015);
+// `client_options` and `last_response` assemble one on demand, which
+// keeps `MbOptions` and `MbRsp` unboxed where it matters, in the retry
+// arithmetic a poll loop runs every turn.
 pub struct MbClient
-    // The socket handle.
-    socket: Int
+    // The socket.
+    socket: Sock
     // The host it is connected to.
     host: Str
     // The port.
     port: Int
     // The next transaction identifier.
-    transaction: Int
+    var transaction: Int
     // The reply timeout in force, in milliseconds.
     timeout_ms: Int
     // How many retries a request gets.
@@ -229,78 +211,23 @@ pub struct MbClient
     idle_close_ms: Int
     // The unit identifier addressed.
     unit: Int
-
-// One open TCP connection, as the transport a request drives.
-//
-// A client cannot hold one: a `Sock` is a handle and not the integer
-// its field can store, and the fields of `MbClient` are not `var`, so
-// the link is made by the request that uses it and closed before that
-// request answers.
-struct MbTcpLink
-    // The socket, for the length of one request.
-    sock: Sock
-    // Whether it is open.  Nothing can change it while the link is
-    // held, and nothing holds one past the request that made it.
-    open: Bool
-    // The deadline a read waits for, in milliseconds.
-    timeout_ms: Int
-
-// Open a TCP link to one server, with the deadline the options give.
-//
-// The connect timeout and the read deadline are the same number: a
-// device that takes longer to answer than to connect is one this
-// client has already decided how long to wait for.
-@tier(app)
-fn tcp_link(host: Str, port: Int, o: MbOptions) -> Result<MbTcpLink, MbError> [net]
-    let deadline = timeout_ms(o)
-    match net.connect_timeout(host, port, deadline)
-        None    => Err(MbTransportFailed("no connection to " + host))
-        Some(s) =>
-            // The deadline is a socket option, and a failure to set it
-            // is answered by the first read rather than here.
-            let _ = net.set_recv_timeout(s, deadline)
-            Ok(MbTcpLink { sock: s, open: true, timeout_ms: deadline })
-
-impl MbTransport[net] for MbTcpLink
-    @tier(app)
-    fn mb_send(self, frame: Bytes) -> ?MbError [net]
-        if net.send_bytes(self.sock, frame)
-            return None
-        // cov: skip — a loopback socket takes every frame this suite hands it, and a refused send needs a peer that stopped reading
-        Some(MbTransportFailed("the connection did not take the frame"))
-
-    @tier(app)
-    fn mb_recv(self, max: Int) -> Result<Bytes, MbError> [net]
-        match net.recv_bytes(self.sock, max)
-            Some(b) =>
-                // An ordinary answer, which may be empty: the deadline
-                // belongs to the socket and `recv_bytes` answers None
-                // for it, so emptiness is what says nothing arrived.
-                Ok(b)
-            None    =>
-                // None is the deadline, a close or an error alike, and
-                // asking which is the difference between a quiet
-                // device and a dropped connection.
-                if net.recv_would_block()
-                    Ok(bytes.zeros(0))
-                else
-                    Err(MbTransportFailed("the connection closed while a reply was expected"))
-
-    @tier(app)
-    // cov: skip — every source path closes the socket itself with `net.close`, so no caller reaches this method on a link
-    fn mb_close(self) -> ?MbError [net]
-        net.close(self.sock)
-        None
-
-    @tier(app)
-    // cov: skip — only `tcp_link` writes the flag, and no source caller asks a link whether it is open
-    fn mb_is_open(self) -> Bool
-        self.open
+    // Whether `close` has not yet been called.
+    var open: Bool
+    // The last reply's header, field by field: the function code, the
+    // exception code, the byte count, and a write's echoed address and
+    // value.
+    var last_fc: Int
+    var last_exception: Int
+    var last_byte_count: Int
+    var last_start: Int
+    var last_value: Int
 
 // Connect to a Modbus TCP server.
 //
 // `[net]` — the socket, and nothing else.  Port 502 is the
-// conventional one and `MB_TCP_PORT` is it.
+// conventional one and `MB_TCP_PORT` is it.  The connect gives up after
+// the options' reply timeout, and the timeout is the socket's receive
+// deadline afterwards.
 //
 // ```novo
 // use mbclient
@@ -314,25 +241,23 @@ impl MbTransport[net] for MbTcpLink
 // ```
 pub @tier(app)
 fn connect(host: Str, port: Int, o: MbOptions) -> Result<MbClient, MbError> [net]
-    match tcp_link(host, port, o)
-        Err(e)   => Err(e)
-        Ok(link) =>
-            // The link proved the host answers, and a client opens its
-            // own for every request, so this one is closed rather than
-            // leaked.  The handle field says no socket is held.
-            net.close(link.sock)
-            Ok(MbClient { socket: 0 - 1, host: host, port: port, transaction: 0,
-                          timeout_ms: timeout_ms(o), retries: retries(o),
-                          backoff_ms: backoff_ms(o),
-                          max_backoff_ms: o.max_backoff_ms,
-                          idle_close_ms: o.idle_close_ms, unit: unit(o) })
+    match net.connect_timeout(host, port, o.timeout_ms)
+        None    =>
+            Err(MbTransportFailed("no connection to ${host} port ${port}"))
+        Some(s) =>
+            let _t = net.set_recv_timeout(s, o.timeout_ms)
+            Ok(MbClient { socket: s, host: host, port: port, transaction: 1, timeout_ms: o.timeout_ms,
+                          retries: o.retries, backoff_ms: o.backoff_ms,
+                          max_backoff_ms: o.max_backoff_ms, idle_close_ms: o.idle_close_ms,
+                          unit: o.unit, open: true, last_fc: 0, last_exception: 0,
+                          last_byte_count: 0, last_start: 0, last_value: 0 })
 
 // Close a connection.  Calling this twice is not an error.
 pub @tier(app)
-fn close(c: MbClient) -> ?MbError [net]
-    // Nothing is held between requests: each one opens the link it
-    // uses and closes it before answering, so this has nothing left to
-    // close and answers the same thing every time.
+fn close(var c: MbClient) -> ?MbError [net]
+    if c.open
+        net.close(c.socket)
+        c.open = false
     None
 
 // The host.
@@ -343,10 +268,7 @@ fn client_host(c: MbClient) -> Str [net]
 // The options in force, assembled from the six flat fields.
 pub @tier(app)
 fn client_options(c: MbClient) -> MbOptions [net]
-    // The six fields back into the one value, which is what makes the
-    // retry arithmetic a single set of functions over `MbOptions`.
-    options(c.timeout_ms, c.retries, c.backoff_ms, c.max_backoff_ms,
-            c.idle_close_ms, c.unit)
+    options(c.timeout_ms, c.retries, c.backoff_ms, c.max_backoff_ms, c.idle_close_ms, c.unit)
 
 // The next transaction identifier this connection will use.
 pub @tier(app)
@@ -361,41 +283,37 @@ fn client_transaction(c: MbClient) -> Int [net]
 // response's data bytes, big-endian, two per register; `mbmap.reg_at`
 // reads one out.
 //
-// AN EXCEPTION IS NOT AN ERROR.  A device that refuses answers a
+// An exception is not an error.  A device that refuses answers a
 // response with an exception code, and this returns it as a successful
 // exchange — the caller asks `mbpdu.rsp_is_exception`.  A `Result`
 // whose error was an exception would make retrying a permanent refusal
 // the natural thing to write.
 pub @tier(app)
-fn read_holding(c: MbClient, start: Int, count: Int) -> Result<Bytes, MbError> [net, time]
-    request(c, mbpdu.read_req(mbpdu.MB_FC_READ_HOLDING, start, count),
-            bytes.zeros(0))
+fn read_holding(var c: MbClient, start: Int, count: Int) -> Result<Bytes, MbError> [net, time]
+    request(var c, mbpdu.read_req(mbpdu.MB_FC_READ_HOLDING, start, count), bytes.zeros(0))
 
 // Read `count` input registers.
 pub @tier(app)
-fn read_input(c: MbClient, start: Int, count: Int) -> Result<Bytes, MbError> [net, time]
-    request(c, mbpdu.read_req(mbpdu.MB_FC_READ_INPUT, start, count),
-            bytes.zeros(0))
+fn read_input(var c: MbClient, start: Int, count: Int) -> Result<Bytes, MbError> [net, time]
+    request(var c, mbpdu.read_req(mbpdu.MB_FC_READ_INPUT, start, count), bytes.zeros(0))
 
 // Read `count` coils, packed eight to a byte, least significant bit
 // first.
 pub @tier(app)
-fn read_coils(c: MbClient, start: Int, count: Int) -> Result<Bytes, MbError> [net, time]
-    request(c, mbpdu.read_req(mbpdu.MB_FC_READ_COILS, start, count),
-            bytes.zeros(0))
+fn read_coils(var c: MbClient, start: Int, count: Int) -> Result<Bytes, MbError> [net, time]
+    request(var c, mbpdu.read_req(mbpdu.MB_FC_READ_COILS, start, count), bytes.zeros(0))
 
 // Read `count` discrete inputs.
 pub @tier(app)
-fn read_discrete(c: MbClient, start: Int, count: Int) -> Result<Bytes, MbError> [net, time]
-    request(c, mbpdu.read_req(mbpdu.MB_FC_READ_DISCRETE_INPUTS, start, count),
-            bytes.zeros(0))
+fn read_discrete(var c: MbClient, start: Int, count: Int) -> Result<Bytes, MbError> [net, time]
+    request(var c, mbpdu.read_req(mbpdu.MB_FC_READ_DISCRETE_INPUTS, start, count), bytes.zeros(0))
 
 // Write one holding register.
 pub @tier(app)
-fn write_holding(c: MbClient, address: Int, value: Int) -> Result<Bytes, MbError> [net, time]
-    request(c, mbpdu.write_single_req(mbpdu.MB_FC_WRITE_SINGLE_HOLDING,
-                                      address, value),
-            bytes.zeros(0))
+fn write_holding(var c: MbClient, address: Int, value: Int) -> Result<Bytes, MbError> [net, time]
+    request(var c,
+        mbpdu.write_single_req(mbpdu.MB_FC_WRITE_SINGLE_HOLDING, address, value),
+        bytes.zeros(0))
 
 // Write one coil, on or off.
 //
@@ -403,67 +321,33 @@ fn write_holding(c: MbClient, address: Int, value: Int) -> Result<Bytes, MbError
 // are the only legal values and a caller should not be able to write a
 // third.
 pub @tier(app)
-fn write_coil(c: MbClient, address: Int, on: Bool) -> Result<Bytes, MbError> [net, time]
-    // The wire value is chosen here rather than taken from the caller,
-    // because a third one is a refusal a device is required to make.
-    var value = mbpdu.MB_COIL_OFF
+fn write_coil(var c: MbClient, address: Int, on: Bool) -> Result<Bytes, MbError> [net, time]
+    var v = mbpdu.MB_COIL_OFF
     if on
-        value = mbpdu.MB_COIL_ON
-    request(c, mbpdu.write_single_req(mbpdu.MB_FC_WRITE_SINGLE_COIL, address, value),
-            bytes.zeros(0))
+        v = mbpdu.MB_COIL_ON
+    request(var c, mbpdu.write_single_req(mbpdu.MB_FC_WRITE_SINGLE_COIL, address, v), bytes.zeros(0))
 
 // Write several holding registers from big-endian words.
 pub @tier(app)
-fn write_holdings(c: MbClient, start: Int, count: Int,
+fn write_holdings(var c: MbClient, start: Int, count: Int,
                   data: Bytes) -> Result<Bytes, MbError> [net, time]
-    // The data travels beside the request record, which carries the
-    // range and not the bytes.
-    request(c, mbpdu.write_multiple_req(mbpdu.MB_FC_WRITE_MULTIPLE_HOLDING,
-                                        start, count),
-            data)
+    request(var c, mbpdu.write_multiple_req(mbpdu.MB_FC_WRITE_MULTIPLE_HOLDING, start, count), data)
 
 // Write several coils from packed bits.
 pub @tier(app)
-fn write_coils(c: MbClient, start: Int, count: Int,
+fn write_coils(var c: MbClient, start: Int, count: Int,
                data: Bytes) -> Result<Bytes, MbError> [net, time]
-    request(c, mbpdu.write_multiple_req(mbpdu.MB_FC_WRITE_MULTIPLE_COILS,
-                                        start, count),
-            data)
+    request(var c, mbpdu.write_multiple_req(mbpdu.MB_FC_WRITE_MULTIPLE_COILS, start, count), data)
 
 // Read one range and write another in one transaction.
 //
-// The read happens FIRST, which is the specification's rule: a caller
-// that expected the written values back reads what was there before.
+// The write happens first, which is the specification's rule
+// (Application Protocol v1.1b3 § 6.17): where the ranges overlap, the
+// read answers the values just written.
 pub @tier(app)
-fn read_write_holdings(c: MbClient, read_start: Int, read_count: Int, write_start: Int,
+fn read_write_holdings(var c: MbClient, read_start: Int, read_count: Int, write_start: Int,
                        write_count: Int, data: Bytes) -> Result<Bytes, MbError> [net, time]
-    request(c, mbpdu.read_write_req(read_start, read_count, write_start, write_count),
-            data)
-
-// One request over one open link, retried while the options say the
-// fault is worth another attempt.
-@tier(app)
-fn attempts<T: MbTransport[e]>(t: T, o: MbOptions, q: MbReq,
-                               data: Bytes) -> Result<Bytes, MbError> [e, time]
-    var answer = exchange(t, o, q, data)
-    var n = 0
-    var trying = true
-    while trying
-        match answer
-            Ok(_)  =>
-                trying = false
-            Err(e) =>
-                if should_retry(o, e, n)
-                    // The wait before a retry is a number the options
-                    // give and this is the one place that sleeps on
-                    // it: `backoff_for` answers it to a caller with a
-                    // scheduler of its own.
-                    core.rt.sleep_ms(backoff_for(o, n))
-                    n = n + 1
-                    answer = exchange(t, o, q, data)
-                else
-                    trying = false
-    answer
+    request(var c, mbpdu.read_write_req(read_start, read_count, write_start, write_count), data)
 
 // Send an arbitrary request and take the response's bytes.
 //
@@ -471,129 +355,40 @@ fn attempts<T: MbTransport[e]>(t: T, o: MbOptions, q: MbReq,
 // device with a vendor function code, or a client that built a request
 // from a configuration file, has somewhere to go.
 pub @tier(app)
-fn request(c: MbClient, q: MbReq, data: Bytes) -> Result<Bytes, MbError> [net, time]
-    // A request this client can refuse to send is refused before the
-    // socket is opened: a count past its function's limit costs a
-    // round trip a device would spend answering exception 3.
+fn request(var c: MbClient, q: MbReq, data: Bytes) -> Result<Bytes, MbError> [net, time]
+    let o = client_options(c)
     match mbpdu.check_req(q)
-        Some(e) => Err(e)
-        None    =>
-            match tcp_link(c.host, c.port, client_options(c))
-                Err(e)   => Err(e)
-                Ok(link) =>
-                    let answer = attempts(link, client_options(c), q, data)
-                    net.close(link.sock)
-                    answer
+        Some(e) =>
+            return Err(e)
+        None    => ()
+    if bytes.len(data) != data_len(q)
+        return Err(MbShortFrame(data_len(q), bytes.len(data)))
+    if not c.open
+        return Err(MbTransportFailed("the connection is closed"))
+    var n = 0
+    var answer = tcp_attempt(var c, q, data)
+    while retry_wanted(o, c.last_exception, answer, n)
+        time.sleep(backoff_for(o, n) as Float / 1000.0)
+        n = n + 1
+        answer = tcp_attempt(var c, q, data)
+    answer
 
 // The response header of the last request, which carries the exception
 // code.
 //
-// Separate from the data — the same shape every other fallible pair in
-// this package has, and the reason the exception is read rather than
+// Separate from the data because a `@value` struct cannot be part of a
+// `Result` (E2015) — the same constraint every other fallible pair in
+// this package meets, and the reason the exception is read rather than
 // returned.
 pub @tier(app)
 fn last_response(c: MbClient) -> MbRsp [net]
-    // Nothing is remembered between requests — a client whose fields
-    // cannot be written has nowhere to keep one — so the header
-    // answered here is the zero one, which no server's answer
-    // resembles.  What a server said is in the bytes a request
-    // answered: `mbpdu.rsp_decode` reads the header back out of them.
-    mbpdu.rsp_decode(bytes.to_byte_list(bytes.zeros(0)), 0, 0)
+    if c.last_exception != 0
+        return mbpdu.exception_rsp(c.last_fc, c.last_exception)
+    if c.last_byte_count > 0 or c.last_fc == mbpdu.MB_FC_READ_COILS or c.last_fc == mbpdu.MB_FC_READ_DISCRETE_INPUTS or c.last_fc == mbpdu.MB_FC_READ_HOLDING or c.last_fc == mbpdu.MB_FC_READ_INPUT or c.last_fc == mbpdu.MB_FC_READ_WRITE_MULTIPLE
+        return mbpdu.read_rsp(c.last_fc, c.last_byte_count)
+    mbpdu.write_rsp(c.last_fc, c.last_start, c.last_value)
 
 // ── Over any transport ───────────────────────────────────────────────
-
-// Assemble the frame a request goes out in over TCP: the header, the
-// request's own bytes, and the caller's data after them.
-@tier(app)
-fn request_frame(header: mbtcp.MbMbap, q: MbReq, data: Bytes) -> Bytes
-    let head = mbpdu.req_header_len(q)
-    let pdu = mbpdu.req_len(q)
-    var buf = bytes.zeros(mbtcp.frame_len(pdu))
-    var i = 0
-    while i < mbtcp.MB_MBAP_LEN
-        bytes.set_u8(buf, i, mbtcp.mbap_byte(header, i))
-        i = i + 1
-    while i < mbtcp.MB_MBAP_LEN + head
-        bytes.set_u8(buf, i, mbpdu.req_byte(q, i - mbtcp.MB_MBAP_LEN))
-        i = i + 1
-    copy_data(var buf, i, data, pdu - head)
-    buf
-
-// Assemble the frame a request goes out in over a serial line.
-@tier(app)
-fn rtu_request_frame(address: Int, q: MbReq, data: Bytes, crc: Int) -> Bytes
-    let head = mbpdu.req_header_len(q)
-    let pdu = mbpdu.req_len(q)
-    var buf = bytes.zeros(mbrtu.frame_len(pdu))
-    var i = 0
-    while i < mbrtu.frame_len(pdu)
-        bytes.set_u8(buf, i, mbrtu.req_frame_byte(address, q, crc, i))
-        i = i + 1
-    copy_data(var buf, mbrtu.pdu_offset() + head, data, pdu - head)
-    buf
-
-// Put the caller's data after a request's own bytes, trimmed to the
-// room the request left for it and never over the check value.
-//
-// The buffer is a `var` parameter because a write goes through the
-// name it is written by, and this one writes into the caller's frame.
-@tier(app)
-fn copy_data(var buf: Bytes, at: Int, data: Bytes, room: Int) -> Bytes
-    // A caller with more bytes than the request's quantity asks for has
-    // a request that does not match its own data, and the frame keeps
-    // the bytes the quantity covers.
-    var n = bytes.len(data)
-    if n > room
-        n = room
-    bytes.copy_into(buf, at, data, 0, n)
-    buf
-
-// Receive one whole TCP frame, asking for the header first and then for
-// exactly what the length field says is missing.
-@tier(app)
-fn recv_tcp_frame<T: MbTransport[e]>(t: T, o: MbOptions) -> Result<Bytes, MbError> [e]
-    var buf = bytes.zeros(0)
-    var complete = false
-    while not complete
-        let wire = bytes.to_byte_list(buf)
-        // The header first, and its length field as soon as the whole
-        // header is there: a frame claiming more than the protocol
-        // allows is refused rather than waited for.  Seven bytes rather
-        // than the six the length field ends at, because a header that
-        // is one byte short decodes to zeros and is refused as one.
-        if bytes.len(buf) >= mbtcp.MB_MBAP_LEN
-            match mbtcp.check_mbap(mbtcp.mbap_decode(wire, 0))
-                Some(e) =>
-                    return Err(e)
-                None    => 0
-        let need = mbtcp.bytes_needed(wire, 0, bytes.len(buf))
-        if need <= 0
-            complete = true
-        else
-            match t.mb_recv(need)
-                Err(e)    =>
-                    return Err(e)
-                Ok(chunk) =>
-                    // Empty is the transport's own timeout, and a
-                    // closed link arrives as an error beside it.
-                    if bytes.len(chunk) == 0
-                        return Err(MbTimedOut(timeout_ms(o)))
-                    buf = bytes.concat([buf, chunk])
-    Ok(buf)
-
-// The bytes a caller gets from a received frame: the response's data,
-// or, for a refusal, the two bytes the exception is written in.
-@tier(app)
-fn payload(frame: Bytes, off: Int, pdu_len: Int, r: MbRsp) -> Bytes
-    // A refusal has no data to answer with, so the refusal itself is
-    // the answer: `mbpdu.rsp_decode` and `mbpdu.rsp_is_exception` read
-    // it, where an empty buffer would lose it.
-    if mbpdu.rsp_is_exception(r)
-        return bytes.slice(frame, off, off + pdu_len)
-    // A read answers from behind its header, and a write's echo is all
-    // header, so its data is empty and a caller builds the echo from
-    // the request it sent.
-    bytes.slice(frame, off + mbpdu.rsp_header_len(r), off + pdu_len)
 
 // Send a request over a caller's transport and take the response's
 // bytes.
@@ -606,43 +401,22 @@ pub @tier(app)
 fn exchange<T: MbTransport[e]>(t: T, o: MbOptions, q: MbReq,
                                data: Bytes) -> Result<Bytes, MbError> [e]
     match mbpdu.check_req(q)
-        Some(e) => Err(e)
-        None    =>
-            // Transaction 0, because an exchange has no connection to
-            // take one from: it is one request on one stream, and the
-            // identifier pairs nothing.
-            let header = mbtcp.mbap(0, unit(o), mbpdu.req_len(q))
-            match t.mb_send(request_frame(header, q, data))
-                Some(e) => Err(e)
-                None    =>
-                    match recv_tcp_frame(t, o)
-                        Err(e)    => Err(e)
-                        Ok(reply) =>
-                            let wire = bytes.to_byte_list(reply)
-                            let h = mbtcp.mbap_decode(wire, 0)
-                            match check_reply(h, header)
-                                Some(e) => Err(e)
-                                None    =>
-                                    let off = mbtcp.pdu_offset()
-                                    let pdu_len = mbtcp.mbap_pdu_len(h)
-                                    let r = mbpdu.rsp_decode(wire, off, pdu_len)
-                                    match mbpdu.check_rsp(r, q)
-                                        Some(e) => Err(e)
-                                        None    => Ok(payload(reply, off, pdu_len, r))
-
-// Why a reply's header is not the answer to this request, or nothing.
-@tier(app)
-fn check_reply(h: mbtcp.MbMbap, q: mbtcp.MbMbap) -> ?MbError
-    // The two identifiers separately, because they are refused for
-    // different reasons: a stale transaction is a reply to something
-    // else, and a different unit is another device's answer.
-    if mbtcp.mbap_transaction(h) != mbtcp.mbap_transaction(q)
-        return Some(MbWrongTransaction(want: mbtcp.mbap_transaction(q),
-                                       found: mbtcp.mbap_transaction(h)))
-    if mbtcp.mbap_unit(h) != mbtcp.mbap_unit(q)
-        return Some(MbWrongUnit(want: mbtcp.mbap_unit(q),
-                                found: mbtcp.mbap_unit(h)))
-    None
+        Some(e) =>
+            return Err(e)
+        None    => ()
+    if bytes.len(data) != data_len(q)
+        return Err(MbShortFrame(data_len(q), bytes.len(data)))
+    let h = mbtcp.mbap(0, o.unit, mbpdu.req_len(q))
+    var frame = bytes.zeros(0)
+    for i in 0..mbtcp.MB_MBAP_LEN
+        frame = frame + bytes.u8(mbtcp.mbap_byte(h, i))
+    frame = frame + pdu_bytes(q, data)
+    var n = 0
+    var answer = transport_round_trip(t, o, frame, false, 0, q)
+    while retry_wanted(o, 0, answer, n)
+        n = n + 1
+        answer = transport_round_trip(t, o, frame, false, 0, q)
+    answer
 
 // Send a request over a transport as an RTU frame, with the CRC the
 // caller computed.
@@ -653,51 +427,22 @@ fn check_reply(h: mbtcp.MbMbap, q: mbtcp.MbMbap) -> ?MbError
 pub @tier(app)
 fn exchange_rtu<T: MbTransport[e]>(t: T, o: MbOptions, address: Int, q: MbReq, data: Bytes,
                                    crc: Int) -> Result<Bytes, MbError> [e]
-    // A broadcast is every device on the line and none of them
-    // answers, so a client that sent one would wait for a reply that
-    // cannot come.  An address outside the range is the other refusal.
-    if mbrtu.is_broadcast(address)
-        return Err(MbBroadcastHasNoReply)
-    if not mbrtu.address_is_valid(address)
-        return Err(MbBadUnitAddress(address))
     match mbpdu.check_req(q)
-        Some(e) => Err(e)
-        None    =>
-            match t.mb_send(rtu_request_frame(address, q, data, crc))
-                Some(e) => Err(e)
-                None    =>
-                    match t.mb_recv(mbrtu.MB_RTU_MAX_FRAME)
-                        Err(e)    => Err(e)
-                        Ok(frame) =>
-                            let len = bytes.len(frame)
-                            // Empty is the transport's own timeout, and
-                            // a frame shorter than the shortest Modbus
-                            // has is refused before a check value is
-                            // computed over it.
-                            if len == 0
-                                return Err(MbTimedOut(timeout_ms(o)))
-                            if len < mbrtu.MB_RTU_EXCEPTION_FRAME_LEN
-                                return Err(MbShortFrame(want: mbrtu.MB_RTU_EXCEPTION_FRAME_LEN,
-                                                        have: len))
-                            let wire = bytes.to_byte_list(frame)
-                            // The reply's check value is not the
-                            // caller's to compute: nothing has seen
-                            // this frame before it arrives, so it is
-                            // computed here from the bytes minus the
-                            // two the value itself occupies.
-                            let computed = mbcrc.crc16(bytes.slice(frame, 0, len - 2))
-                            match mbrtu.check_frame(wire, 0, len, computed)
-                                Some(e) => Err(e)
-                                None    =>
-                                    let found = mbrtu.frame_address(wire, 0, len)
-                                    if found != address
-                                        return Err(MbWrongUnit(want: address, found: found))
-                                    let off = mbrtu.pdu_offset()
-                                    let pdu_len = mbrtu.pdu_len(len)
-                                    let r = mbpdu.rsp_decode(wire, off, pdu_len)
-                                    match mbpdu.check_rsp(r, q)
-                                        Some(e) => Err(e)
-                                        None    => Ok(payload(frame, off, pdu_len, r))
+        Some(e) =>
+            return Err(e)
+        None    => ()
+    if bytes.len(data) != data_len(q)
+        return Err(MbShortFrame(data_len(q), bytes.len(data)))
+    if address < 0 or address > mbrtu.MB_ADDR_MAX
+        return Err(MbBadUnitAddress(address))
+    var frame = bytes.u8(address) + pdu_bytes(q, data)
+    frame = frame + bytes.u8(mbrtu.crc_low_byte(crc)) + bytes.u8(mbrtu.crc_high_byte(crc))
+    var n = 0
+    var answer = transport_round_trip(t, o, frame, true, address, q)
+    while retry_wanted(o, 0, answer, n)
+        n = n + 1
+        answer = transport_round_trip(t, o, frame, true, address, q)
+    answer
 
 // ── Polling ──────────────────────────────────────────────────────────
 
@@ -718,15 +463,9 @@ fn exchange_rtu<T: MbTransport[e]>(t: T, o: MbOptions, address: Int, q: MbReq, d
 // ```
 pub @tier(app)
 fn requests_per_interval(req_len: Int, rsp_len: Int, baud: Int, interval_ms: Int) -> Int []
-    // The request goes out, the answer comes back, and a silence
-    // separates the exchange from the next: the device's own thinking
-    // time is not in here, because it belongs to a timeout rather than
-    // to a schedule.
-    let both = mbrtu.transmit_us(req_len, baud) + mbrtu.transmit_us(rsp_len, baud)
-    let each = both + 2 * mbrtu.silence_us(baud)
-    if each <= 0
-        return 0
-    interval_ms * 1000 / each
+    // Never 0: the two silences are at least 1750 microseconds each.
+    let per = mbrtu.transmit_us(req_len, baud) + mbrtu.transmit_us(rsp_len, baud) + 2 * mbrtu.silence_us(baud)
+    interval_ms * 1000 / per
 
 // Whether a poll schedule fits its interval, given the same numbers.
 //
@@ -735,8 +474,6 @@ fn requests_per_interval(req_len: Int, rsp_len: Int, baud: Int, interval_ms: Int
 // often and nothing anywhere reports it.
 pub @tier(app)
 fn schedule_fits(requests: Int, req_len: Int, rsp_len: Int, baud: Int, interval_ms: Int) -> Bool []
-    // A schedule fits when its requests are no more than the interval
-    // holds, and an interval that holds none fits a schedule of none.
     requests <= requests_per_interval(req_len, rsp_len, baud, interval_ms)
 
 // How many reads a range of `count` registers takes, given the
@@ -754,8 +491,6 @@ fn schedule_fits(requests: Int, req_len: Int, rsp_len: Int, baud: Int, interval_
 // ```
 pub @tier(app)
 fn split_count(count: Int, limit: Int) -> Int []
-    // Rounded up, and a limit of zero is a caller with nothing to
-    // split by rather than a division to trap on.
     if count <= 0 or limit <= 0
         return 0
     (count + limit - 1) / limit
@@ -763,18 +498,202 @@ fn split_count(count: Int, limit: Int) -> Int []
 // Where read `n` of a split begins.
 pub @tier(app)
 fn split_start(start: Int, n: Int, limit: Int) -> Int []
-    // Every read before the last one covers the whole limit, so the
-    // nth begins n limits further on.
     start + n * limit
 
 // How many units read `n` of a split covers — the last one is short.
 pub @tier(app)
 fn split_len(count: Int, n: Int, limit: Int) -> Int []
-    // What is left after the reads before this one, which is the whole
-    // limit for every read but the last.
-    let left = count - n * limit
-    if left > limit
-        return limit
-    if left < 0
+    let rest = count - n * limit
+    if rest <= 0
         return 0
-    left
+    if rest > limit
+        return limit
+    rest
+
+// ── Helpers ──────────────────────────────────────────────────────────
+
+// How many data bytes a request carries after its header.
+@tier(app)
+fn data_len(q: MbReq) -> Int
+    mbpdu.req_len(q) - mbpdu.req_header_len(q)
+
+// A request's protocol data unit: its header and the caller's data.
+@tier(app)
+fn pdu_bytes(q: MbReq, data: Bytes) -> Bytes
+    var out = bytes.zeros(0)
+    for i in 0..mbpdu.req_header_len(q)
+        out = out + bytes.u8(mbpdu.req_byte(q, i))
+    out + data
+
+// The big-endian word at `off` of a buffer.
+@tier(app)
+fn be16(b: Bytes, off: Int) -> Int
+    ((bytes.byte_at(b, off) ?? 0) << 8) | (bytes.byte_at(b, off + 1) ?? 0)
+
+// How many more bytes a TCP reply needs, from the MBAP length field.
+@tier(app)
+fn tcp_need(got: Bytes) -> Int
+    let have = bytes.len(got)
+    if have < mbtcp.MB_TCP_HEADER_PREFIX
+        return mbtcp.MB_TCP_HEADER_PREFIX - have
+    mbtcp.MB_TCP_HEADER_PREFIX + be16(got, 4) - have
+
+// How many more bytes an RTU reply needs, counted from its function
+// code and byte count; -1 when the function code is not one this
+// package implements.
+@tier(app)
+fn rtu_need(got: Bytes) -> Int
+    let have = bytes.len(got)
+    if have < 2
+        return 2 - have
+    let fc = bytes.byte_at(got, 1) ?? 0
+    let first = mbrtu.rsp_bytes_needed(fc)
+    if (fc & mbpdu.MB_EXCEPTION_FLAG) == 0 and first < 0
+        return 0 - 1
+    if have < 3 and first > have
+        return first - have
+    mbrtu.expected_rsp_len(fc, bytes.byte_at(got, 2) ?? 0) - have
+
+// The reply's data bytes once its header has been checked against the
+// request: a read's data, nothing for a write or an exception, whose
+// byte counts are 0.
+@tier(app)
+fn reply_data(r: MbRsp, pdu: Bytes) -> Bytes
+    if mbpdu.rsp_is_exception(r) or mbpdu.rsp_byte_count(r) == 0
+        return bytes.zeros(0)
+    bytes.slice(pdu, 2, 2 + mbpdu.rsp_byte_count(r))
+
+// Whether attempt `n` is followed by another: a transport fault the
+// options retry, or an answer whose exception says to ask again.
+@tier(app)
+fn retry_wanted(o: MbOptions, exception: Int, answer: Result<Bytes, MbError>, n: Int) -> Bool
+    match answer
+        Ok(_)  => should_retry_exception(o, exception, n)
+        Err(e) => should_retry(o, e, n)
+
+// One attempt at a request on the connection: the next transaction
+// identifier, the frame out and the reply in.
+@tier(app)
+fn tcp_attempt(var c: MbClient, q: MbReq, data: Bytes) -> Result<Bytes, MbError> [net, time]
+    let tid = c.transaction
+    c.transaction = mbtcp.next_transaction(tid)
+    // An attempt that fails leaves no reply behind it.
+    c.last_exception = 0
+    tcp_round_trip(var c, mbtcp.mbap(tid, c.unit, mbpdu.req_len(q)), q, data)
+
+// One request and its reply over the connection's socket: the frame
+// out, the reply counted in by its length field, the header and the
+// reply checked, and the reply recorded for `last_response`.
+@tier(app)
+fn tcp_round_trip(var c: MbClient, h: MbMbap, q: MbReq,
+                  data: Bytes) -> Result<Bytes, MbError> [net, time]
+    var frame = bytes.zeros(0)
+    for i in 0..mbtcp.MB_MBAP_LEN
+        frame = frame + bytes.u8(mbtcp.mbap_byte(h, i))
+    frame = frame + pdu_bytes(q, data)
+    if not net.send_bytes(c.socket, frame)
+        return Err(MbTransportFailed("the send to ${c.host} failed"))
+    let deadline = time.now() + c.timeout_ms as Float / 1000.0
+    var got = bytes.zeros(0)
+    var need = tcp_need(got)
+    while need > 0
+        if time.now() > deadline
+            return Err(MbTimedOut(c.timeout_ms))
+        match net.recv_bytes(c.socket, need)
+            Some(b) =>
+                got = got + b
+            None    =>
+                if not net.recv_would_block()
+                    return Err(MbTransportFailed("${c.host} closed the connection"))
+        need = tcp_need(got)
+        if bytes.len(got) > mbtcp.MB_TCP_MAX_FRAME
+            return Err(MbFrameTooLong(bytes.len(got)))
+    let wire = bytes.to_byte_list(got)
+    let rh = mbtcp.mbap_decode(wire, 0)
+    match mbtcp.check_mbap(rh)
+        Some(e) =>
+            return Err(e)
+        None    => ()
+    if mbtcp.mbap_transaction(rh) != mbtcp.mbap_transaction(h)
+        return Err(MbWrongTransaction(mbtcp.mbap_transaction(h), mbtcp.mbap_transaction(rh)))
+    if mbtcp.mbap_unit(rh) != mbtcp.mbap_unit(h)
+        return Err(MbWrongUnit(mbtcp.mbap_unit(h), mbtcp.mbap_unit(rh)))
+    let pdu_len = mbtcp.mbap_pdu_len(rh)
+    let r = mbpdu.rsp_decode(wire, mbtcp.MB_MBAP_LEN, pdu_len)
+    match mbpdu.check_rsp(r, q)
+        Some(e) =>
+            return Err(e)
+        None    => ()
+    if mbpdu.rsp_len(r) != pdu_len
+        return Err(MbShortFrame(mbpdu.rsp_len(r), pdu_len))
+    c.last_fc = mbpdu.rsp_fc(r)
+    c.last_exception = mbpdu.rsp_exception(r)
+    c.last_byte_count = mbpdu.rsp_byte_count(r)
+    c.last_start = mbpdu.rsp_start(r)
+    c.last_value = mbpdu.rsp_value(r)
+    Ok(reply_data(r, bytes.slice(got, mbtcp.MB_MBAP_LEN, mbtcp.MB_MBAP_LEN + pdu_len)))
+
+// One frame out over a caller's transport and its reply in.  An RTU
+// reply is counted in by its function code and byte count and its CRC
+// checked through `mbcrc`; a TCP one by its length field.  A broadcast
+// answers at once, with no data, since nothing replies to one.
+@tier(app)
+fn transport_round_trip<T: MbTransport[e]>(t: T, o: MbOptions, frame: Bytes, rtu: Bool,
+                                           address: Int, q: MbReq) -> Result<Bytes, MbError> [e]
+    match t.mb_send(frame)
+        Some(e) =>
+            return Err(e)
+        None    => ()
+    if rtu and mbrtu.is_broadcast(address)
+        return Ok(bytes.zeros(0))
+    var got = bytes.zeros(0)
+    var need = 1
+    if rtu
+        need = rtu_need(got)
+    else
+        need = tcp_need(got)
+    while need > 0
+        match t.mb_recv(need)
+            Err(e) =>
+                return Err(e)
+            Ok(b)  =>
+                if bytes.len(b) == 0
+                    return Err(MbTimedOut(o.timeout_ms))
+                got = got + b
+        if rtu
+            need = rtu_need(got)
+            if need < 0
+                return Err(MbWrongFunction(mbpdu.req_fc(q), bytes.byte_at(got, 1) ?? 0))
+        else
+            need = tcp_need(got)
+        if bytes.len(got) > mbtcp.MB_TCP_MAX_FRAME
+            return Err(MbFrameTooLong(bytes.len(got)))
+    let wire = bytes.to_byte_list(got)
+    let n = bytes.len(got)
+    var off = mbtcp.MB_MBAP_LEN
+    var pdu_len = 0
+    if rtu
+        let computed = mbcrc.crc16(bytes.slice(got, 0, n - 2))
+        match mbrtu.check_frame(wire, 0, n, computed)
+            Some(e) =>
+                return Err(e)
+            None    => ()
+        if mbrtu.frame_address(wire, 0, n) != address
+            return Err(MbWrongUnit(address, mbrtu.frame_address(wire, 0, n)))
+        off = mbrtu.pdu_offset()
+        pdu_len = mbrtu.pdu_len(n)
+    else
+        let rh = mbtcp.mbap_decode(wire, 0)
+        match mbtcp.check_mbap(rh)
+            Some(e) =>
+                return Err(e)
+            None    => ()
+        if mbtcp.mbap_unit(rh) != o.unit
+            return Err(MbWrongUnit(o.unit, mbtcp.mbap_unit(rh)))
+        pdu_len = mbtcp.mbap_pdu_len(rh)
+    let r = mbpdu.rsp_decode(wire, off, pdu_len)
+    match mbpdu.check_rsp(r, q)
+        Some(e) =>
+            return Err(e)
+        None    => ()
+    Ok(reply_data(r, bytes.slice(got, off, off + pdu_len)))

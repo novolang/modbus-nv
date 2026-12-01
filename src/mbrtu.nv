@@ -1,33 +1,25 @@
 // mbrtu.nv — RTU framing: an address byte, a protocol data unit, a
 // CRC, and a silence.
 //
-// THE FRAME HAS NO DELIMITER AND THAT IS THE WHOLE DIFFICULTY.  Modbus
-// RTU puts nothing at the start or the end of a frame: what separates
-// two frames on an RS-485 line is 3.5 CHARACTER TIMES OF SILENCE, and
-// a receiver that does not measure it cannot tell where one frame ends
-// and the next begins.  Every RTU implementation that "sometimes drops
-// frames under load" is one that guessed at this.
+// An RTU frame has no delimiter.  What separates two frames on a serial
+// line is 3.5 character times of silence (Serial Line v1.02
+// § 2.5.1.1), and a gap of more than 1.5 character times inside a frame
+// makes it incomplete.  `silence_us` and `char_timeout_us` answer the
+// two figures for a baud rate; at 19200 baud and above they are fixed
+// at 1750 and 750 microseconds, because 3.5 characters at 115200 baud
+// is 304 microseconds.  This module has no clock: the caller measures
+// the gaps, and `mbserial` does so on its line's clock.
 //
-// SO THE SILENCE IS A NUMBER THIS PACKAGE ANSWERS AND THE CALLER
-// TIMES.  `silence_us` is 3.5 character times at a baud rate, with the
-// specification's own exception: at 19200 baud and above the figure is
-// FIXED at 1750 µs rather than computed, because 3.5 characters at
-// 115200 is 304 µs and no general-purpose operating system can measure
-// that reliably.  A `core` package has no clock, so it cannot wait —
-// which is exactly right here, since the thing that measures the gap
-// is a UART interrupt on a device and a serial port's inter-character
-// timeout on a host, and neither is this package's.
+// Most frames' lengths can be counted instead.  A read request is
+// eight bytes, a multiple write is nine plus the byte count at offset
+// 6, and a read reply is five plus the byte count at offset 2.
+// `expected_req_len`, `expected_rsp_len`, `header_bytes_needed` and
+// `rsp_bytes_needed` are that arithmetic.
 //
-// THE CRC IS AN `Int` THE CALLER SUPPLIES.  crc-nv carries CRC-16/MODBUS
-// by name and `mbcrc` is the one-line bridge; every function here takes
-// the number, which is what lets a gateway with a CRC peripheral pass
-// its hardware's answer in and what keeps this module out of any
-// dependency's module closure.
-//
-// AND THE CRC GOES OUT LOW BYTE FIRST, which is the one place Modbus
-// is little-endian: the protocol data unit is big-endian throughout
-// and the two check bytes are not.  `crc_low_byte` and `crc_high_byte`
-// exist so that cannot be written the other way round by accident.
+// The CRC is an `Int` the caller supplies, from `mbcrc` or from a CRC
+// peripheral.  It goes out low byte first, the one little-endian field
+// in Modbus (Serial Line v1.02 § 2.5.1.2); `crc_low_byte` and
+// `crc_high_byte` are the two bytes in the order they are sent.
 
 use mbpdu
 use mberr
@@ -46,8 +38,8 @@ pub const MB_RTU_OVERHEAD = 3
 
 // The broadcast address: 0.
 //
-// A request to address 0 reaches every device on the line and NONE OF
-// THEM ANSWERS, which is the rule a client has to know before it sends
+// A request to address 0 reaches every device on the line and none of
+// them answers, which is the rule a client has to know before it sends
 // one: waiting for a reply to a broadcast is waiting forever, and the
 // only thing that ends it is the turnaround delay.
 pub const MB_ADDR_BROADCAST = 0
@@ -68,7 +60,7 @@ pub const MB_ADDR_MAX = 247
 // ```
 pub @tier(embedded)
 fn frame_len(pdu_len: Int) -> Int []
-    MB_RTU_OVERHEAD + pdu_len
+    pdu_len + MB_RTU_OVERHEAD
 
 // How long the protocol data unit inside a frame of `frame_len` bytes
 // is.
@@ -79,7 +71,6 @@ fn pdu_len(frame_len: Int) -> Int []
 // Where the protocol data unit begins inside a frame: 1.
 pub @tier(embedded)
 fn pdu_offset() -> Int []
-    // The address byte, and then the protocol data unit.
     1
 
 // Where the CRC begins inside a frame of `frame_len` bytes.
@@ -87,24 +78,13 @@ pub @tier(embedded)
 fn crc_offset(frame_len: Int) -> Int []
     frame_len - 2
 
-// The byte at `i` of a buffer, or 0 when `i` is outside it.
-//
-// A frame off a line is input, and a length that ran past what arrived
-// is a thing that happens rather than a programming error: it is what a
-// receiver holding a truncated frame has.
-@tier(embedded)
-fn byte_at(buf: [u8], i: Int) -> Int
-    if i < 0 or i >= list.len(buf)
-        return 0
-    buf[i]
-
 // The unit address a frame is addressed to, or -1 when the bytes are
 // too short to say.
 pub @tier(embedded)
 fn frame_address(buf: [u8], off: Int, len: Int) -> Int []
-    if len < 1
+    if len < 1 or off < 0 or off >= list.len(buf)
         return 0 - 1
-    byte_at(buf, off)
+    buf[off] as Int
 
 // Whether an address is one a device may be configured to.
 //
@@ -136,7 +116,7 @@ fn is_broadcast(address: Int) -> Bool []
 // device on the line doing the same.
 pub @tier(embedded)
 fn addressed_to_us(to: Int, address: Int) -> Bool []
-    to == address or is_broadcast(to)
+    to == address or to == MB_ADDR_BROADCAST
 
 // Whether a request to this address expects an answer at all.
 //
@@ -144,14 +124,14 @@ fn addressed_to_us(to: Int, address: Int) -> Bool []
 // its timeout on every single write it broadcasts.
 pub @tier(embedded)
 fn expects_reply(address: Int) -> Bool []
-    not is_broadcast(address)
+    address != MB_ADDR_BROADCAST
 
 // ── Building and reading a frame ─────────────────────────────────────
 
 // The `i`-th byte of an RTU frame carrying a request to `address`,
 // with the CRC the caller computed.
 //
-// The CRC goes out LOW BYTE FIRST — the one place in Modbus that is
+// The CRC goes out low byte first — the one place in Modbus that is
 // little-endian, against a protocol data unit that is big-endian
 // throughout.
 //
@@ -165,37 +145,30 @@ fn expects_reply(address: Int) -> Bool []
 // ```
 pub @tier(embedded)
 fn req_frame_byte(address: Int, q: MbReq, crc: Int, i: Int) -> Int []
-    let pdu = mbpdu.req_len(q)
-    let total = frame_len(pdu)
-    // A byte outside the frame is the caller's data, which this record
-    // cannot carry, or past the end of the frame; neither is its to
-    // answer.
-    if i < 0 or i >= total
-        return 0
+    let n = mbpdu.req_len(q)
     if i == 0
-        return address
-    if i < total - 2
+        return address & 0xFF
+    if i >= 1 and i <= n
         return mbpdu.req_byte(q, i - 1)
-    // The last two bytes are the check value, and the LOW one goes
-    // first — the one place Modbus is little-endian.
-    if i == total - 2
+    if i == n + 1
         return crc_low_byte(crc)
-    crc_high_byte(crc)
+    if i == n + 2
+        return crc_high_byte(crc)
+    0 - 1
 
 // The `i`-th byte of an RTU frame carrying a response.
 pub @tier(embedded)
 fn rsp_frame_byte(address: Int, r: MbRsp, crc: Int, i: Int) -> Int []
-    let pdu = mbpdu.rsp_len(r)
-    let total = frame_len(pdu)
-    if i < 0 or i >= total
-        return 0
+    let n = mbpdu.rsp_len(r)
     if i == 0
-        return address
-    if i < total - 2
+        return address & 0xFF
+    if i >= 1 and i <= n
         return mbpdu.rsp_byte(r, i - 1)
-    if i == total - 2
+    if i == n + 1
         return crc_low_byte(crc)
-    crc_high_byte(crc)
+    if i == n + 2
+        return crc_high_byte(crc)
+    0 - 1
 
 // The low byte of a CRC, which goes out first.
 //
@@ -212,17 +185,14 @@ fn crc_low_byte(crc: Int) -> Int []
 // The high byte, which goes out second.
 pub @tier(embedded)
 fn crc_high_byte(crc: Int) -> Int []
-    (crc >>> 8) & 0xFF
+    (crc >> 8) & 0xFF
 
 // The CRC carried at the end of a frame, read low byte first.
 pub @tier(embedded)
 fn frame_crc(buf: [u8], off: Int, len: Int) -> Int []
-    // The two bytes before the end of the frame, read LOW FIRST: a
-    // caller that assembled them the other way round would compare a
-    // byte-swapped number against a correct one and never see a match.
-    let low = byte_at(buf, off + len - 2)
-    let high = byte_at(buf, off + len - 1)
-    high * 256 + low
+    if len < 2 or off < 0 or off + len > list.len(buf)
+        return 0 - 1
+    buf[off + len - 2] as Int | (buf[off + len - 1] as Int << 8)
 
 // Whether a frame's carried CRC matches the one the caller computed
 // over everything before it.
@@ -235,7 +205,7 @@ fn frame_crc(buf: [u8], off: Int, len: Int) -> Int []
 // ```
 pub @tier(embedded)
 fn crc_ok(buf: [u8], off: Int, len: Int, computed: Int) -> Bool []
-    frame_crc(buf, off, len) == computed
+    len >= 4 and frame_crc(buf, off, len) == (computed & 0xFFFF)
 
 // How many bytes of a frame the CRC covers: everything but the two
 // CRC bytes themselves.
@@ -244,28 +214,18 @@ fn crc_covers(frame_len: Int) -> Int []
     frame_len - 2
 
 // Why a frame cannot be acted on, or nothing.
-pub @tier(rt)
+pub @tier(app)
 fn check_frame(buf: [u8], off: Int, len: Int, computed_crc: Int) -> ?MbError []
-    // The length first, because a frame that is longer than the
-    // protocol allows says nothing about what it holds.
+    if len < 4
+        return Some(MbShortFrame(4, len))
     if len > MB_RTU_MAX_FRAME
         return Some(MbFrameTooLong(len))
-    // The shortest frame Modbus has is the fixed exception response:
-    // an address, a flagged function code, a reason and two check
-    // bytes.  Anything shorter is not a frame that lost bytes, it is
-    // not a frame.
-    if len < MB_RTU_EXCEPTION_FRAME_LEN
-        return Some(MbShortFrame(want: MB_RTU_EXCEPTION_FRAME_LEN, have: len))
-    // Then the check value, because a frame whose check failed holds
-    // bytes that may be anything at all — including an address that
-    // would be refused for the wrong reason.
+    if off < 0 or off + len > list.len(buf)
+        return Some(MbShortFrame(len, list.len(buf) - off))
     let carried = frame_crc(buf, off, len)
-    if carried != computed_crc
-        return Some(MbBadCrc(want: computed_crc, have: carried))
-    let address = frame_address(buf, off, len)
-    if not address_is_valid(address) and not is_broadcast(address)
-        return Some(MbBadUnitAddress(address))
-    return None
+    if carried != (computed_crc & 0xFFFF)
+        return Some(MbBadCrc(computed_crc & 0xFFFF, carried))
+    None
 
 // ── How long a frame will be ─────────────────────────────────────────
 //
@@ -274,10 +234,10 @@ fn check_frame(buf: [u8], off: Int, len: Int, computed_crc: Int) -> ?MbError []
 // timing problem into a counting one for every frame whose length is
 // determined by its header.
 
-// How long a REQUEST frame for this function code will be, or -1 when
+// How long a request frame for this function code will be, or -1 when
 // the length depends on a byte that has not arrived yet.
 //
-// A read request is always eight bytes; a multiple write is nine plus
+// A read request is always eight bytes; a multiple write is eight plus
 // its byte count, which is at offset 6 — so a receiver reads seven
 // bytes, learns the rest, and never has to time anything.  That is the
 // difference between a gateway that works at 115200 baud and one that
@@ -292,61 +252,49 @@ fn check_frame(buf: [u8], off: Int, len: Int, computed_crc: Int) -> ?MbError []
 // ```
 pub @tier(embedded)
 fn expected_req_len(fc: Int, byte_count: Int) -> Int []
-    // A multiple write is the only request whose length is unknown
-    // until its own length byte has arrived: nine bytes of address,
-    // function code, range, quantity and that byte, plus the data, plus
-    // two of check value.
     if fc == mbpdu.MB_FC_WRITE_MULTIPLE_COILS or fc == mbpdu.MB_FC_WRITE_MULTIPLE_HOLDING
+        if byte_count < 0
+            return 0 - 1
         return 9 + byte_count
-    // Function 23 names two ranges before its length byte, so its fixed
-    // part is thirteen bytes rather than nine.
     if fc == mbpdu.MB_FC_READ_WRITE_MULTIPLE
+        if byte_count < 0
+            return 0 - 1
         return 13 + byte_count
-    // A code this package does not implement has no length to count,
-    // and -1 is how a receiver is told to fall back on timing.
-    if not mbpdu.is_supported(fc)
-        return 0 - 1
-    // Everything else is fixed: an address, five bytes of protocol data
-    // unit and two of check value, whatever quantity it carries.
-    8
+    if fc >= mbpdu.MB_FC_READ_COILS and fc <= mbpdu.MB_FC_WRITE_SINGLE_HOLDING
+        return 8
+    0 - 1
 
-// How long a RESPONSE frame will be, given the function code and the
+// How long a response frame will be, given the function code and the
 // byte count at offset 2 where the function has one.
 pub @tier(embedded)
 fn expected_rsp_len(fc: Int, byte_count: Int) -> Int []
-    // An exception response is the one reply whose length is known from
-    // its function code alone: the flagged code and the reason, in five
-    // bytes, and no data at all.
     if (fc & mbpdu.MB_EXCEPTION_FLAG) != 0
         return MB_RTU_EXCEPTION_FRAME_LEN
-    if not mbpdu.is_supported(fc)
-        return 0 - 1
-    // A read answers with a byte count and then that many bytes: an
-    // address, the function code, the count, the data and two of check
-    // value.
-    if mbpdu.is_read_function(fc)
+    if fc >= mbpdu.MB_FC_READ_COILS and fc <= mbpdu.MB_FC_READ_INPUT or fc == mbpdu.MB_FC_READ_WRITE_MULTIPLE
+        if byte_count < 0
+            return 0 - 1
         return 5 + byte_count
-    // A write answers with an echo and no data, so it is always eight.
-    8
+    if fc == mbpdu.MB_FC_WRITE_SINGLE_COIL or fc == mbpdu.MB_FC_WRITE_SINGLE_HOLDING or fc == mbpdu.MB_FC_WRITE_MULTIPLE_COILS or fc == mbpdu.MB_FC_WRITE_MULTIPLE_HOLDING
+        return 8
+    0 - 1
 
-// How many bytes a receiver must have before it can work out the rest
-// of the frame's length, for this function code.
+// How many bytes of a request frame, the address byte included, a
+// receiver must have before `expected_req_len` can answer, for this
+// function code; -1 for a code this package does not implement.
 //
-// Two for a read response — the function code and the byte count — and
-// seven for a multiple write request.  The number a receive state
-// machine is written around.
+// Two for a read or a single write — the address and the function code
+// — seven for a multiple write, whose byte count is at offset 6, and
+// eleven for function 23.  The number a server's receive state machine
+// is written around; `rsp_bytes_needed` is the client's.
 pub @tier(embedded)
 fn header_bytes_needed(fc: Int) -> Int []
-    // A multiple write's length byte sits after the range and the
-    // quantity, seven bytes into the frame.
     if fc == mbpdu.MB_FC_WRITE_MULTIPLE_COILS or fc == mbpdu.MB_FC_WRITE_MULTIPLE_HOLDING
         return 7
-    // Function 23's sits after two complete ranges, ten bytes in.
     if fc == mbpdu.MB_FC_READ_WRITE_MULTIPLE
-        return 10
-    // Everything else is decidable from the function code, which is the
-    // second byte: the address comes first.
-    2
+        return 11
+    if fc >= mbpdu.MB_FC_READ_COILS and fc <= mbpdu.MB_FC_WRITE_SINGLE_HOLDING
+        return 2
+    0 - 1
 
 // How long an exception response frame always is: 5.
 //
@@ -360,11 +308,9 @@ pub const MB_RTU_EXCEPTION_FRAME_LEN = 5
 // before it has counted them.
 pub @tier(embedded)
 fn looks_like_exception(buf: [u8], off: Int, len: Int) -> Bool []
-    // Two bytes is enough: the address, and the function code with its
-    // high bit, which is where an exception lives.
-    if len < 2
+    if len < 2 or off < 0 or off + 1 >= list.len(buf)
         return false
-    (byte_at(buf, off + 1) & mbpdu.MB_EXCEPTION_FLAG) != 0
+    (buf[off + 1] as Int & mbpdu.MB_EXCEPTION_FLAG) != 0
 
 // ── The silence, as a number the caller times ────────────────────────
 
@@ -372,7 +318,7 @@ fn looks_like_exception(buf: [u8], off: Int, len: Int) -> Bool []
 //
 // A start bit, eight data bits, a parity bit and a stop bit.  A line
 // configured 8N1 — no parity, one stop bit — still has to be timed as
-// ELEVEN bits per character rather than ten, because the
+// eleven bits per character rather than ten, because the
 // specification's character time is defined that way and a device that
 // computed ten is 10% impatient.
 pub const MB_BITS_PER_CHAR = 11
@@ -385,9 +331,18 @@ pub const MB_FIXED_SILENCE_BAUD = 19200
 // 1750.
 pub const MB_FIXED_SILENCE_US = 1750
 
+// The fixed inter-character timeout above 19200 baud, in microseconds:
+// 750.  Serial Line v1.02 § 2.5.1.1 fixes both timers at that rate.
+pub const MB_FIXED_CHAR_TIMEOUT_US = 750
+
+// The turnaround delay after a broadcast, in microseconds: 100 ms, the
+// lower end of the 100 to 200 ms Serial Line v1.02 § 2.4.1 gives as
+// typical.
+pub const MB_TURNAROUND_US = 100000
+
 // The inter-frame silence at this baud rate, in microseconds.
 //
-// 3.5 character times below 19200 baud, and a FIXED 1750 µs at and
+// 3.5 character times below 19200 baud, and a fixed 1750 µs at and
 // above it — which is the specification's own exception, and the
 // reason for it is arithmetic: 3.5 characters at 115200 baud is 304 µs
 // and nothing running an operating system can measure that reliably.
@@ -408,38 +363,26 @@ pub const MB_FIXED_SILENCE_US = 1750
 // ```
 pub @tier(embedded)
 fn silence_us(baud: Int) -> Int []
-    // A baud rate is a divisor and zero is not a line: a caller that
-    // has not configured one gets 0 rather than a trap.
-    if baud <= 0
-        return 0
-    if baud >= MB_FIXED_SILENCE_BAUD
+    if baud <= 0 or baud >= MB_FIXED_SILENCE_BAUD
         return MB_FIXED_SILENCE_US
-    // Three and a half character times of eleven bits each, in
-    // microseconds.  The numerator carries the half as a whole number,
-    // which is seven characters over two.
-    7 * MB_BITS_PER_CHAR * 1000000 / (2 * baud)
+    // 3.5 characters of 11 bits: 38.5 bit times, in microseconds.
+    38500000 / baud
 
-// The inter-CHARACTER timeout at this baud rate, in microseconds: 1.5
+// The inter-character timeout at this baud rate, in microseconds: 1.5
 // character times, fixed at 750 µs at and above 19200 baud.
 //
 // A different number from the inter-frame silence and a different
-// job: a gap longer than this INSIDE a frame means the frame is
+// job: a gap longer than this inside a frame means the frame is
 // corrupt and must be discarded, where a gap longer than the
 // inter-frame silence means the frame is over.  An implementation with
 // only one of the two timers either accepts frames with holes in them
 // or splits good ones.
 pub @tier(embedded)
 fn char_timeout_us(baud: Int) -> Int []
-    if baud <= 0
-        return 0
-    // The specification's fixed figure at and above 19200 baud, as 1750
-    // microseconds is the inter-frame one.  It has no named constant
-    // beside them because this is the only place it appears.
-    if baud >= MB_FIXED_SILENCE_BAUD
-        return 750
-    // One and a half character times, the half carried the same way as
-    // the silence's.
-    3 * MB_BITS_PER_CHAR * 1000000 / (2 * baud)
+    if baud <= 0 or baud >= MB_FIXED_SILENCE_BAUD
+        return MB_FIXED_CHAR_TIMEOUT_US
+    // 1.5 characters of 11 bits: 16.5 bit times, in microseconds.
+    16500000 / baud
 
 // How long one character takes at this baud rate, in microseconds.
 pub @tier(embedded)
@@ -466,9 +409,6 @@ pub @tier(embedded)
 fn transmit_us(frame_len: Int, baud: Int) -> Int []
     if baud <= 0
         return 0
-    // Every character of the frame at the character time, with the
-    // multiplication before the division so that one rounded character
-    // is not then multiplied by the frame's length.
     frame_len * MB_BITS_PER_CHAR * 1000000 / baud
 
 // How long a client should wait for a reply to a request of
@@ -482,12 +422,9 @@ fn transmit_us(frame_len: Int, baud: Int) -> Int []
 // that a dead device stalls a poll loop.
 pub @tier(embedded)
 fn reply_timeout_us(req_len: Int, rsp_len: Int, baud: Int, device_ms: Int) -> Int []
-    // Four terms and no fudge: the request goes out, the device thinks
-    // for as long as the caller says it does, the answer comes back,
-    // and two silences separate this exchange from the next.
     transmit_us(req_len, baud) + device_ms * 1000 + transmit_us(rsp_len, baud) + 2 * silence_us(baud)
 
-// How long a client must wait after a BROADCAST before sending
+// How long a client must wait after a broadcast before sending
 // anything else, in microseconds.
 //
 // Nobody answers a broadcast, so there is no reply to wait for — but
@@ -497,8 +434,19 @@ fn reply_timeout_us(req_len: Int, rsp_len: Int, baud: Int, device_ms: Int) -> In
 // intermittent exception 6 from whichever device was slowest.
 pub @tier(embedded)
 fn turnaround_us(baud: Int) -> Int []
-    // The specification's broadcast rule: no device answers, every
-    // device on the line acts, and the master waits a turnaround delay
-    // it puts at 100 to 200 ms.  The low end of that range, plus the
-    // silence that ends the frame the devices are acting on.
-    silence_us(baud) + 100000
+    MB_TURNAROUND_US + silence_us(baud)
+
+// How many bytes of a response frame, the address byte included, a
+// receiver must have before `expected_rsp_len` can answer, for this
+// function code; -1 for a code this package does not implement.
+//
+// Three for a read, whose byte count is at offset 2, and for any
+// exception, whose flag is in the function code at offset 1; two for a
+// write, whose echo is always eight bytes.
+pub @tier(embedded)
+fn rsp_bytes_needed(fc: Int) -> Int []
+    if fc >= mbpdu.MB_FC_READ_COILS and fc <= mbpdu.MB_FC_READ_INPUT or fc == mbpdu.MB_FC_READ_WRITE_MULTIPLE
+        return 3
+    if fc == mbpdu.MB_FC_WRITE_SINGLE_COIL or fc == mbpdu.MB_FC_WRITE_SINGLE_HOLDING or fc == mbpdu.MB_FC_WRITE_MULTIPLE_COILS or fc == mbpdu.MB_FC_WRITE_MULTIPLE_HOLDING
+        return 2
+    0 - 1

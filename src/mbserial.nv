@@ -1,0 +1,733 @@
+// mbserial.nv — Modbus RTU on a serial line: a server and a client
+// that run on a microcontroller with nothing allocated after start-up.
+//
+// The other modules answer numbers and leave the bytes and the clock to
+// the caller.  This one moves the bytes.  It reaches the line through
+// `MbPort[e]`, which takes one byte, sends one byte, reads a
+// microsecond clock and pauses, in the shape of shell-nv's
+// `ShellPort[e]`.  It reaches what is behind the addresses through
+// `MbRegisters[e]`.  Each frame is kept in a 256-byte buffer inside a
+// `@value` struct the program holds, so a server in a module-level
+// `var` is static memory, and a request is received, checked, answered
+// and sent with nothing taken from the heap.
+//
+// A program's loop is three calls: `receive` reads the line until a
+// frame is ready, `answer` runs it against the registers, and `send`
+// writes the reply.  Each call binds one of the two traits' effect
+// parameters, since a function binds at most one (E3005).
+//
+// The server counts a request's length where it can: a read or a
+// single write is eight bytes, a multiple write nine plus the byte count
+// at offset 6, and function 23 thirteen plus the byte count at offset
+// 10.  A counted frame is answered when its last byte arrives.  The
+// silence decides the rest (Serial Line v1.02 § 2.5.1.1): a frame of a
+// function code this package does not implement ends at 3.5 character
+// times of silence and is answered with exception 1, a gap of more than
+// 1.5 character times inside a frame breaks it, and a broken or partial
+// frame is dropped.  Both timers come from `mbrtu` for the line's baud
+// rate and are measured on the port's clock.
+//
+// Each received byte is folded into a running CRC-16/MODBUS through
+// `mbcrc.crc16_step`.  A frame followed by its own two check bytes, low
+// byte first, folds to 0, so a frame is checked by one comparison.
+//
+// A request the map does not cover, a quantity past its limit, a byte
+// count that does not follow from the quantity, and a value the
+// program's `MbRegisters` refuses are each answered with an exception.
+// A frame with a bad CRC, a frame for another unit and a broadcast get
+// no reply (Serial Line v1.02 § 2.4.1).
+//
+// `MbMaster` is the client on the same line.  It frames a request,
+// waits for the silence the line needs between frames, sends it, and
+// counts the reply in with a timeout on the port's clock.  A fault is an
+// `Int` code, `MB_FAULT_*`, because each `MbError` variant carries a
+// payload, which is a heap block on a device; `fault_error` turns a
+// code into an `MbError` on a host.  An exception is not a fault: the
+// exchange answers `MB_OK` and `reply_exception` reads the code.
+
+use mbpdu
+use mbrtu
+use mbmap
+use mbcrc
+use mberr
+
+// ── The line ─────────────────────────────────────────────────────────
+
+// A serial line the server and the client run over.
+//
+// `take_byte` answers the next byte the line has received, 0 to 255, or
+// -1 at once when none is waiting; it never waits.  `put_byte` sends
+// one byte.  `now_us` reads a microsecond clock with any origin, which
+// the two timers are measured on.  `pause_us` waits; the poll loop
+// calls it while the line is quiet, one half of a character time at a
+// time, so a board whose clock advances only in its delays still
+// measures the silence.  `e` is the effects the transport costs: `[hw]`
+// for a board's UART, nothing for an in-memory line in a test.
+pub trait MbPort[e]
+    fn take_byte(self) -> Int [e]
+    fn put_byte(self, b: Int) [e]
+    fn now_us(self) -> Int [e]
+    fn pause_us(self, us: Int) [e]
+
+// ── The register map's contents ──────────────────────────────────────
+
+// What is behind a server's addresses.
+//
+// The map has already checked the range, so every method is called
+// for an address that exists.  `mb_accept` is asked once per request,
+// before anything is read or written, and answers 0 or the exception
+// code to reply with instead: `MB_EX_SERVER_BUSY` for a device in the
+// middle of a long command, `MB_EX_SERVER_FAILURE` for a sensor that
+// did not answer, `MB_EX_ILLEGAL_DATA_VALUE` for a write the program
+// will not take.  The two setters answer 0 or an exception code too,
+// for a value refused one register at a time; a refusal stops the
+// write there.
+//
+// `space` is one of `mbmap.MB_SPACE_*`.  A register value is 0 to
+// 65535.  `e` is the effects the implementation costs: `[hw, mutate]`
+// for registers kept in a module-level `var` beside a board's
+// peripherals, `[mutate]` for a table in a test.
+pub trait MbRegisters[e]
+    fn mb_accept(self, q: MbReq) -> Int [e]
+    fn mb_bit(self, space: Int, address: Int) -> Bool [e]
+    fn mb_reg(self, space: Int, address: Int) -> Int [e]
+    fn mb_set_bit(self, address: Int, on: Bool) -> Int [e]
+    fn mb_set_reg(self, address: Int, value: Int) -> Int [e]
+
+// ── The server ───────────────────────────────────────────────────────
+
+// A server's state: the frame being received, the reply being sent, the
+// map, the unit address, the two timers, and counts of what it has
+// seen.  572 bytes; hold one in a module-level `var`.
+pub @value
+struct MbServer
+    rx: Vec[u8; 256]
+    tx: Vec[u8; 256]
+    map: MbRegMap
+    unit: Int
+    // The two timers and the poll loop's quiet step, in microseconds.
+    silence_us: Int
+    gap_us: Int
+    step_us: Int
+    // The clock's reading at the last byte received.
+    last_us: Int
+    // The running CRC over `rx`.
+    crc: Int
+    // The frame's length once it is known, or -1.
+    want: Int
+    // A gap or an overflow broke the frame being received.
+    broken: Bool
+    // Requests answered with data or an echo, requests answered with an
+    // exception, frames dropped for a bad CRC, frames dropped broken or
+    // short, frames for another unit, and broadcasts acted on.
+    answered: Int
+    exceptions: Int
+    crc_errors: Int
+    dropped: Int
+    others: Int
+    broadcasts: Int
+
+// A server for unit `unit` on a line at `baud`, serving `map`.
+pub @tier(embedded)
+fn server(unit: Int, baud: Int, map: MbRegMap) -> MbServer
+    var step = mbrtu.char_time_us(baud) / 2
+    if step < 10
+        step = 10
+    MbServer {
+        rx: Vec.new(),
+        tx: Vec.new(),
+        map: map,
+        unit: unit,
+        silence_us: mbrtu.silence_us(baud),
+        gap_us: mbrtu.char_timeout_us(baud),
+        step_us: step,
+        last_us: 0,
+        crc: 0xFFFF,
+        want: 0 - 1,
+        broken: false,
+        answered: 0,
+        exceptions: 0,
+        crc_errors: 0,
+        dropped: 0,
+        others: 0,
+        broadcasts: 0 }
+
+impl MbServer
+    // Requests answered with data or an echo.
+    @tier(embedded)
+    fn answered_count(var self) -> Int
+        self.answered
+
+    // Requests answered with an exception.
+    @tier(embedded)
+    fn exception_count(var self) -> Int
+        self.exceptions
+
+    // Frames dropped for a bad CRC.
+    @tier(embedded)
+    fn crc_error_count(var self) -> Int
+        self.crc_errors
+
+    // Frames dropped broken, short or over-long.
+    @tier(embedded)
+    fn dropped_count(var self) -> Int
+        self.dropped
+
+    // Frames addressed to another unit.
+    @tier(embedded)
+    fn other_unit_count(var self) -> Int
+        self.others
+
+    // Broadcasts acted on.
+    @tier(embedded)
+    fn broadcast_count(var self) -> Int
+        self.broadcasts
+
+    // The bytes of the reply waiting to be sent.
+    @tier(embedded)
+    fn reply_len(var self) -> Int
+        self.tx.len()
+
+    // Byte `i` of the reply waiting to be sent, or -1.
+    @tier(embedded)
+    fn reply_byte(var self, i: Int) -> Int
+        if i < 0 or i >= self.tx.len()
+            return 0 - 1
+        self.tx[i] as Int
+
+// Forgets the frame being received.
+@no_alloc
+@tier(embedded)
+fn restart(var s: MbServer)
+    s.rx.clear()
+    s.crc = 0xFFFF
+    s.want = 0 - 1
+    s.broken = false
+
+// Hands the server one byte received at `now_us`.  Answers true when
+// the byte completed a frame whose length was counted; `answer` then
+// builds the reply.
+pub @no_alloc
+@tier(embedded)
+fn feed(var s: MbServer, b: Int, now_us: Int) -> Bool
+    if s.rx.len() > 0
+        let gap = now_us - s.last_us
+        if gap >= s.silence_us
+            // The frame before this byte ended at the silence without
+            // reaching its counted length: drop it and start again.
+            s.dropped = s.dropped + 1
+            restart(var s)
+        elif gap > s.gap_us
+            s.broken = true
+    s.last_us = now_us
+    match s.rx.push((b & 255) as u8)
+        Ok(_)  => ()
+        Err(_) =>
+            s.broken = true
+            return false
+    s.crc = mbcrc.crc16_step(s.crc, b & 255)
+    let n = s.rx.len()
+    if n == 2
+        let fc = s.rx[1] as Int
+        if mbrtu.header_bytes_needed(fc) == 2
+            s.want = mbrtu.expected_req_len(fc, 0)
+    elif n == 7 and (rx_fc(var s) == mbpdu.MB_FC_WRITE_MULTIPLE_COILS or rx_fc(var s) == mbpdu.MB_FC_WRITE_MULTIPLE_HOLDING)
+        s.want = mbrtu.expected_req_len(rx_fc(var s), s.rx[6] as Int)
+    elif n == 11 and rx_fc(var s) == mbpdu.MB_FC_READ_WRITE_MULTIPLE
+        s.want = mbrtu.expected_req_len(rx_fc(var s), s.rx[10] as Int)
+    s.want > 0 and n == s.want
+
+// Tells the server the line is quiet at `now_us`.  Answers true when
+// the silence has ended a frame that `answer` should look at: one
+// whose length could not be counted, or one broken by a gap.
+pub @no_alloc
+@tier(embedded)
+fn idle(var s: MbServer, now_us: Int) -> Bool
+    if s.rx.len() == 0
+        return false
+    if now_us - s.last_us < s.silence_us
+        return false
+    if s.rx.len() < 4
+        s.dropped = s.dropped + 1
+        restart(var s)
+        return false
+    true
+
+// The function code of the frame being received, which has at least
+// two bytes when this is asked.
+@tier(embedded)
+fn rx_fc(var s: MbServer) -> Int
+    s.rx[1] as Int
+
+// The big-endian word at byte `i` of the received frame.
+@tier(embedded)
+fn rx_word(var s: MbServer, i: Int) -> Int
+    (s.rx[i] as Int << 8) | s.rx[i + 1] as Int
+
+// Appends one byte to the reply.
+@tier(embedded)
+fn tx_byte(var s: MbServer, b: Int)
+    let _ = s.tx.push((b & 255) as u8)
+
+// Appends the reply's CRC, low byte first.
+@no_alloc
+@tier(embedded)
+fn tx_seal(var s: MbServer)
+    var crc = mbcrc.crc16_start()
+    for i in 0..s.tx.len()
+        crc = mbcrc.crc16_step(crc, s.tx[i] as Int)
+    tx_byte(var s, mbrtu.crc_low_byte(crc))
+    tx_byte(var s, mbrtu.crc_high_byte(crc))
+
+// The request in the received frame.  A function code this package does
+// not implement decodes with its code and zeros, which `exception_for`
+// answers with exception 1.
+@no_alloc
+@tier(embedded)
+fn rx_request(var s: MbServer) -> MbReq
+    let fc = rx_fc(var s)
+    let n = s.rx.len()
+    if not mbpdu.is_supported(fc) or n < 8
+        return mbpdu.read_req(fc, 0, 0)
+    if fc == mbpdu.MB_FC_WRITE_SINGLE_COIL or fc == mbpdu.MB_FC_WRITE_SINGLE_HOLDING
+        return mbpdu.write_single_req(fc, rx_word(var s, 2), rx_word(var s, 4))
+    if fc == mbpdu.MB_FC_READ_WRITE_MULTIPLE
+        if n < 13
+            return mbpdu.read_req(fc, 0, 0)
+        return mbpdu.read_write_req(rx_word(var s, 2), rx_word(var s, 4), rx_word(var s, 6), rx_word(var s, 8))
+    mbpdu.read_req(fc, rx_word(var s, 2), rx_word(var s, 4))
+
+// Whether the byte count a multiple write carries follows from its
+// quantity and the frame holds that many data bytes.
+@tier(embedded)
+fn rx_byte_count_ok(var s: MbServer, q: MbReq) -> Bool
+    let fc = q.fc
+    var at = 0
+    if fc == mbpdu.MB_FC_WRITE_MULTIPLE_COILS or fc == mbpdu.MB_FC_WRITE_MULTIPLE_HOLDING
+        at = 6
+    elif fc == mbpdu.MB_FC_READ_WRITE_MULTIPLE
+        at = 10
+    else
+        return true
+    let want = mbpdu.req_len(q) - mbpdu.req_header_len(q)
+    (s.rx[at] as Int) == want and s.rx.len() == at + 1 + want + 2
+
+// Checks the frame that `feed` or `idle` finished, runs it against the
+// map and the program's registers, and leaves the reply in the server,
+// CRC included.  Answers the reply's length, or 0 when nothing is to be
+// sent: a bad CRC, a broken or short frame, another unit's frame, or a
+// broadcast.  The received frame is forgotten either way.
+pub @tier(embedded)
+fn answer<R: MbRegisters[e]>(var s: MbServer, r: R) -> Int [e]
+    s.tx.clear()
+    if s.broken or s.rx.len() < 4
+        s.dropped = s.dropped + 1
+        restart(var s)
+        return 0
+    if s.crc != 0
+        s.crc_errors = s.crc_errors + 1
+        restart(var s)
+        return 0
+    let to = s.rx[0] as Int
+    if not mbrtu.addressed_to_us(to, s.unit)
+        s.others = s.others + 1
+        restart(var s)
+        return 0
+    let q = rx_request(var s)
+    var ex = mbmap.exception_for(s.map, q)
+    if ex == 0 and not rx_byte_count_ok(var s, q)
+        ex = mbpdu.MB_EX_ILLEGAL_DATA_VALUE
+    if ex == 0
+        ex = r.mb_accept(q)
+    if ex == 0
+        ex = perform(var s, r, q)
+    if ex != 0
+        s.tx.clear()
+        tx_byte(var s, s.unit)
+        tx_byte(var s, q.fc | mbpdu.MB_EXCEPTION_FLAG)
+        tx_byte(var s, ex)
+        s.exceptions = s.exceptions + 1
+    else
+        s.answered = s.answered + 1
+    restart(var s)
+    if mbrtu.is_broadcast(to)
+        s.broadcasts = s.broadcasts + 1
+        s.tx.clear()
+        return 0
+    tx_seal(var s)
+    s.tx.len()
+
+// Performs a request the map and the program have accepted, writing the
+// reply's header and data into `s.tx`.  Answers 0, or the exception code
+// a setter answered.
+@tier(embedded)
+fn perform<R: MbRegisters[e]>(var s: MbServer, r: R, q: MbReq) -> Int [e]
+    let fc = q.fc
+    tx_byte(var s, s.unit)
+    tx_byte(var s, fc)
+    if fc == mbpdu.MB_FC_WRITE_SINGLE_COIL
+        let ex = r.mb_set_bit(q.start, mbpdu.coil_is_on(q.value))
+        if ex != 0
+            return ex
+        echo(var s, 2, 4)
+        return 0
+    if fc == mbpdu.MB_FC_WRITE_SINGLE_HOLDING
+        let ex = r.mb_set_reg(q.start, q.value)
+        if ex != 0
+            return ex
+        echo(var s, 2, 4)
+        return 0
+    if fc == mbpdu.MB_FC_WRITE_MULTIPLE_COILS
+        for i in 0..q.count
+            let byte = s.rx[7 + mbmap.bit_byte_index(i)] as Int
+            let on = ((byte >> mbmap.bit_in_byte(i)) & 1) == 1
+            let ex = r.mb_set_bit(q.start + i, on)
+            if ex != 0
+                return ex
+        echo(var s, 2, 4)
+        return 0
+    if fc == mbpdu.MB_FC_WRITE_MULTIPLE_HOLDING
+        for i in 0..q.count
+            let ex = r.mb_set_reg(q.start + i, rx_word(var s, 7 + 2 * i))
+            if ex != 0
+                return ex
+        echo(var s, 2, 4)
+        return 0
+    if fc == mbpdu.MB_FC_READ_WRITE_MULTIPLE
+        // The write is performed before the read (Application Protocol
+        // v1.1b3 § 6.17).
+        for i in 0..q.write_count
+            let ex = r.mb_set_reg(q.write_start + i, rx_word(var s, 11 + 2 * i))
+            if ex != 0
+                return ex
+    let space = mbmap.space_of(fc)
+    tx_byte(var s, mbpdu.expected_byte_count(q))
+    if mbmap.space_is_bits(space)
+        var acc = 0
+        for i in 0..q.count
+            if r.mb_bit(space, q.start + i)
+                acc = acc | (1 << mbmap.bit_in_byte(i))
+            if mbmap.bit_in_byte(i) == 7 or i == q.count - 1
+                tx_byte(var s, acc)
+                acc = 0
+    else
+        for i in 0..q.count
+            let v = r.mb_reg(space, q.start + i)
+            tx_byte(var s, mbmap.reg_high_byte(v))
+            tx_byte(var s, mbmap.reg_low_byte(v))
+    0
+
+// Copies `n` bytes of the request from byte `at` into the reply: a
+// write's echo of its address and its value or quantity.
+@tier(embedded)
+fn echo(var s: MbServer, at: Int, n: Int)
+    for i in 0..n
+        tx_byte(var s, s.rx[at + i] as Int)
+
+// Sends the reply waiting in the server and empties it.
+pub @tier(embedded)
+fn send<P: MbPort[e]>(var s: MbServer, port: P) [e]
+    for i in 0..s.tx.len()
+        port.put_byte(s.tx[i] as Int)
+    s.tx.clear()
+
+// Reads what the line has waiting, at most `budget` bytes, and answers
+// true as soon as a frame is ready for `answer`: one whose counted
+// length has arrived, or one the silence has ended.  When the line is
+// quiet it pauses one step first, half a character time, so a board
+// whose clock advances only in its delays still sees the silence.
+// Bytes after a finished frame stay on the line for the next call.
+//
+// A program's loop is `receive`, then `answer` against its registers,
+// then `send` when the answer has a reply:
+//
+// ```novo norun:fragment
+// if mbserial.receive(srv, line, 64)
+//     if mbserial.answer(srv, regs) > 0
+//         mbserial.send(srv, line)
+// ```
+pub @tier(embedded)
+fn receive<P: MbPort[e]>(var s: MbServer, port: P, budget: Int) -> Bool [e]
+    for _i in 0..budget
+        let b = port.take_byte()
+        if b < 0
+            port.pause_us(s.step_us)
+            return idle(var s, port.now_us())
+        if feed(var s, b, port.now_us())
+            return true
+    false
+
+// ── The client ───────────────────────────────────────────────────────
+
+// The exchange answered: the server replied, with data, an echo or an
+// exception.
+pub const MB_OK = 0
+// No reply, or not the whole of one, inside the timeout.
+pub const MB_FAULT_TIMEOUT = 1
+// The reply's CRC does not match its bytes.
+pub const MB_FAULT_CRC = 2
+// The reply came from another unit.
+pub const MB_FAULT_UNIT = 3
+// The reply answers another function code.
+pub const MB_FAULT_FUNCTION = 4
+// The reply's byte count, or a write's echo, does not follow from the
+// request.
+pub const MB_FAULT_BYTE_COUNT = 5
+// The request was refused before it was sent: `mbpdu.check_req`
+// refused it, or its data does not fill its count.
+pub const MB_FAULT_REQUEST = 6
+// The reply is longer than a frame can be.
+pub const MB_FAULT_TOO_LONG = 7
+
+// A client's state: the request being sent, the reply being received,
+// the two timers and the timeout, the request's header, and counts of
+// what it has seen.  Hold one in a module-level `var`.
+pub @value
+struct MbMaster
+    tx: Vec[u8; 256]
+    rx: Vec[u8; 256]
+    silence_us: Int
+    gap_us: Int
+    step_us: Int
+    timeout_us: Int
+    // The clock's reading when the line last carried a byte.
+    last_us: Int
+    // The request the reply is checked against.
+    req: MbReq
+    unit: Int
+    // Exchanges answered, faults, and exceptions among the answers.
+    answers: Int
+    faults: Int
+    exceptions: Int
+
+// A client on a line at `baud` that waits `timeout_us` for a reply.
+// `mbrtu.reply_timeout_us` is where the number should come from.
+pub @tier(embedded)
+fn master(baud: Int, timeout_us: Int) -> MbMaster
+    var step = mbrtu.char_time_us(baud) / 2
+    if step < 10
+        step = 10
+    MbMaster {
+        tx: Vec.new(),
+        rx: Vec.new(),
+        silence_us: mbrtu.silence_us(baud),
+        gap_us: mbrtu.char_timeout_us(baud),
+        step_us: step,
+        timeout_us: timeout_us,
+        last_us: 0,
+        req: mbpdu.read_req(0, 0, 0),
+        unit: 0,
+        answers: 0,
+        faults: 0,
+        exceptions: 0 }
+
+impl MbMaster
+    // Exchanges the server answered, exceptions included.
+    @tier(embedded)
+    fn answer_count(var self) -> Int
+        self.answers
+
+    // Exchanges that ended in a fault.
+    @tier(embedded)
+    fn fault_count(var self) -> Int
+        self.faults
+
+    // Answers that were exceptions.
+    @tier(embedded)
+    fn exception_count(var self) -> Int
+        self.exceptions
+
+// Starts a request to `unit`: its address and its header.  A multiple
+// write's data follows through `add_reg` or `add_bits`.
+pub @no_alloc
+@tier(embedded)
+fn begin(var m: MbMaster, unit: Int, q: MbReq)
+    m.tx.clear()
+    m.req = q
+    m.unit = unit
+    let _a = m.tx.push((unit & 255) as u8)
+    for i in 0..mbpdu.req_header_len(q)
+        let _b = m.tx.push((mbpdu.req_byte(q, i) & 255) as u8)
+
+// Adds one register value to a multiple write's data.
+pub @no_alloc
+@tier(embedded)
+fn add_reg(var m: MbMaster, value: Int)
+    let _h = m.tx.push(((value >> 8) & 255) as u8)
+    let _l = m.tx.push((value & 255) as u8)
+
+// Adds one byte of packed coils, least significant bit first, to a
+// multiple write's data.
+pub @no_alloc
+@tier(embedded)
+fn add_bits(var m: MbMaster, packed: Int)
+    let _b = m.tx.push((packed & 255) as u8)
+
+// How many more reply bytes the client needs, or -1 for a reply whose
+// length cannot be known.
+@tier(embedded)
+fn rx_need(var m: MbMaster) -> Int
+    let have = m.rx.len()
+    if have < 2
+        return 2 - have
+    let fc = m.rx[1] as Int
+    if (fc & mbpdu.MB_EXCEPTION_FLAG) != 0
+        return mbrtu.MB_RTU_EXCEPTION_FRAME_LEN - have
+    let first = mbrtu.rsp_bytes_needed(fc)
+    if first < 0
+        return 0 - 1
+    if have < first
+        return first - have
+    if first < 3
+        return mbrtu.expected_rsp_len(fc, 0) - have
+    mbrtu.expected_rsp_len(fc, m.rx[2] as Int) - have
+
+// Sends the request `begin` started, after the silence the line asks
+// between frames, and waits up to the timeout for the reply.  Answers
+// `MB_OK` when the server answered, with data, an echo or an exception,
+// or one of the `MB_FAULT_*` codes.  A broadcast answers `MB_OK` once
+// it is sent and the turnaround delay has passed, since nobody replies.
+pub @tier(embedded)
+fn exchange<P: MbPort[e]>(var m: MbMaster, port: P) -> Int [e]
+    let q = m.req
+    let data = mbpdu.req_len(q) - mbpdu.req_header_len(q)
+    if mbpdu.exception_for(q) != 0 or m.tx.len() != 1 + mbpdu.req_header_len(q) + data
+        m.faults = m.faults + 1
+        return MB_FAULT_REQUEST
+    // The silence before a frame: the line has been quiet for 3.5
+    // characters since the last byte it carried.
+    var quiet = 0
+    for _k in 0..m.silence_us / m.step_us + 1
+        if port.now_us() - m.last_us >= m.silence_us or quiet >= m.silence_us
+            break
+        port.pause_us(m.step_us)
+        quiet = quiet + m.step_us
+    // Anything still on the line is a late reply to an earlier request.
+    for _k in 0..mbrtu.MB_RTU_MAX_FRAME
+        if port.take_byte() < 0
+            break
+    var crc = mbcrc.crc16_start()
+    for i in 0..m.tx.len()
+        let b = m.tx[i] as Int
+        crc = mbcrc.crc16_step(crc, b)
+        port.put_byte(b)
+    port.put_byte(mbrtu.crc_low_byte(crc))
+    port.put_byte(mbrtu.crc_high_byte(crc))
+    m.rx.clear()
+    if mbrtu.is_broadcast(m.unit)
+        for _k in 0..mbrtu.MB_TURNAROUND_US / m.step_us + 1
+            port.pause_us(m.step_us)
+        m.last_us = port.now_us()
+        m.answers = m.answers + 1
+        return MB_OK
+    // The reply, counted in.  The timeout is measured on the port's
+    // clock and on the pauses taken while waiting, so a clock that
+    // advances only in its delays still ends the wait.
+    let start = port.now_us()
+    var waited = 0
+    var rcrc = mbcrc.crc16_start()
+    var need = rx_need(var m)
+    // Each pass takes a byte or pauses one step, so the bound is the
+    // timeout in steps and the longest frame in bytes.
+    for _k in 0..m.timeout_us / m.step_us + mbrtu.MB_RTU_MAX_FRAME + 1
+        if need <= 0
+            break
+        let b = port.take_byte()
+        if b < 0
+            if port.now_us() - start > m.timeout_us or waited > m.timeout_us
+                break
+            port.pause_us(m.step_us)
+            waited = waited + m.step_us
+        else
+            match m.rx.push((b & 255) as u8)
+                Ok(_)  => ()
+                Err(_) =>
+                    // A byte count above 251 claims more than a frame
+                    // holds.
+                    m.faults = m.faults + 1
+                    return MB_FAULT_TOO_LONG
+            rcrc = mbcrc.crc16_step(rcrc, b & 255)
+            need = rx_need(var m)
+            if need < 0
+                m.last_us = port.now_us()
+                m.faults = m.faults + 1
+                return MB_FAULT_FUNCTION
+    m.last_us = port.now_us()
+    if need > 0
+        m.faults = m.faults + 1
+        return MB_FAULT_TIMEOUT
+    let fault = check_reply(var m, rcrc)
+    if fault != MB_OK
+        m.faults = m.faults + 1
+        return fault
+    m.answers = m.answers + 1
+    if reply_exception(var m) != 0
+        m.exceptions = m.exceptions + 1
+    MB_OK
+
+// Why the reply in `m.rx` cannot be believed, or `MB_OK`.
+@tier(embedded)
+fn check_reply(var m: MbMaster, crc: Int) -> Int
+    if crc != 0
+        return MB_FAULT_CRC
+    if (m.rx[0] as Int) != m.unit
+        return MB_FAULT_UNIT
+    let fc = m.rx[1] as Int
+    let q = m.req
+    if (fc & 0x7F) != q.fc
+        return MB_FAULT_FUNCTION
+    if (fc & mbpdu.MB_EXCEPTION_FLAG) != 0
+        return MB_OK
+    if mbpdu.is_read_function(q.fc)
+        if (m.rx[2] as Int) != mbpdu.expected_byte_count(q)
+            return MB_FAULT_BYTE_COUNT
+        return MB_OK
+    // A write's echo: the address, then the value or the quantity, as
+    // the request carried them.
+    for i in 2..6
+        if (m.rx[i] as Int) != (m.tx[i] as Int)
+            return MB_FAULT_BYTE_COUNT
+    MB_OK
+
+// The exception code of the last reply, or 0.
+pub @tier(embedded)
+fn reply_exception(var m: MbMaster) -> Int
+    if m.rx.len() < 3
+        return 0
+    if (m.rx[1] as Int & mbpdu.MB_EXCEPTION_FLAG) == 0
+        return 0
+    m.rx[2] as Int
+
+// Register `i` of the last reply's data, or -1.
+pub @tier(embedded)
+fn reply_reg(var m: MbMaster, i: Int) -> Int
+    let at = 3 + 2 * i
+    if i < 0 or reply_exception(var m) != 0 or at + 1 >= m.rx.len() - 2
+        return 0 - 1
+    (m.rx[at] as Int << 8) | m.rx[at + 1] as Int
+
+// Bit `i` of the last reply's packed data.
+pub @tier(embedded)
+fn reply_bit(var m: MbMaster, i: Int) -> Bool
+    let at = 3 + mbmap.bit_byte_index(i)
+    if i < 0 or reply_exception(var m) != 0 or at >= m.rx.len() - 2
+        return false
+    ((m.rx[at] as Int >> mbmap.bit_in_byte(i)) & 1) == 1
+
+// The `MbError` a fault code stands for, on a host where the package's
+// error type is wanted.  `MB_OK` has none and answers `MbTimedOut(0)`.
+pub @tier(app)
+fn fault_error(fault: Int, var m: MbMaster) -> MbError
+    if fault == MB_FAULT_CRC
+        return MbBadCrc(0, 0)
+    if fault == MB_FAULT_UNIT
+        return MbWrongUnit(m.unit, 0 - 1)
+    if fault == MB_FAULT_FUNCTION
+        return MbWrongFunction(m.req.fc, 0 - 1)
+    if fault == MB_FAULT_BYTE_COUNT
+        return MbByteCountMismatch(mbpdu.expected_byte_count(m.req), 0 - 1)
+    if fault == MB_FAULT_REQUEST
+        return MbCountTooLarge(m.req.fc, m.req.count, mbpdu.max_count(m.req.fc))
+    if fault == MB_FAULT_TOO_LONG
+        return MbFrameTooLong(mbrtu.MB_RTU_MAX_FRAME + 1)
+    MbTimedOut(m.timeout_us / 1000)

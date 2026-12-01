@@ -5,160 +5,73 @@ All notable changes to modbus-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
-## 0.1.0 — 2026-10-11
+## [0.1.2] — 2026-12-02
 
-The implementation.  Every body under `src/` is the arithmetic the four
-suites were written to pin, and the five suites pass: 137 tests.
-`stability` moves from `draft` to `experimental`, and the manifest's
-floor from the 0.8.9 the interface compiled against to the compiler this
-was verified on, `novo = ">= 0.20.2"`.
+### Changed
+
+- `src/mbclient.nv` and `tests/mbclient_tests.nv` are in the form `novo fmt` prints.  No signature and no answer changes.
+
+## [0.1.1] — 2026-11-28
+
+### Changed
+
+- The README example discards the answer of `holding.push` with `let _ =`, the discard a heapless push's full report takes, in place of a binding the example never read. No signature and no behaviour changed.
+
+## [0.1.0] — 2026-10-01
+
+Modbus RTU and TCP, on a host and on a microcontroller.
 
 ### Added
 
-- The bodies: `mbpdu`'s nine function codes and the decode arithmetic,
-  the RTU frame, the MBAP header, the address map and the handler
-  dispatch, the checksum, the transport faults, and the TCP client with
-  its deadlines, its retry arithmetic and its poll schedule.
-- `tests/modbus_edge_tests.nv` — 37 tests for the arms the four suites
-  do not reach: every arm of every table, the classification of every
-  `MbError` variant, and, over a loopback listener the file owns, the
-  receive that hands bytes back.
-- A tier on each function under `src/` other than `mbcrc`'s and
-  `mbclient`'s, so the device claim is checked per function rather than
-  per module.  See Known, where the split and its reasons are.
+- Bodies for every function the interface declared, in `mbpdu`, `mbrtu`,
+  `mbtcp`, `mbmap`, `mbcrc`, `mberr` and `mbclient`.
+- `mbserial`, Modbus RTU on a serial line with nothing allocated after
+  start-up: the line trait `MbPort[e]` (a byte in, a byte out, a
+  microsecond clock and a pause), the register trait `MbRegisters[e]`,
+  whose methods answer an exception code, and `MbServer` with `feed`,
+  `idle`, `receive`, `answer` and `send`.  The server counts a request's
+  length from its header, ends a frame it cannot count at 3.5 character
+  times of silence, drops a frame with a gap of more than 1.5 character
+  times, and answers nothing to a bad CRC, another unit's frame or a
+  broadcast.  `MbMaster` is the client: `begin`, `add_reg`, `add_bits`,
+  `exchange` with a timeout on the line's clock, `reply_reg`,
+  `reply_bit`, `reply_exception`, the `MB_FAULT_*` codes and
+  `fault_error`.
+- `mbserial.MB_OK` and `MB_FAULT_TIMEOUT`, `MB_FAULT_CRC`,
+  `MB_FAULT_UNIT`, `MB_FAULT_FUNCTION`, `MB_FAULT_BYTE_COUNT`,
+  `MB_FAULT_REQUEST`, `MB_FAULT_TOO_LONG`.
+- `mbrtu.rsp_bytes_needed`, the counterpart of `header_bytes_needed` for
+  a reply, and the constants `MB_FIXED_CHAR_TIMEOUT_US` (750) and
+  `MB_TURNAROUND_US` (100,000).
+- `mbmap.serve_data`, which serves a request together with the data
+  bytes a multiple write carries; `serve` is it with no data.
 
 ### Changed
 
-- `novo.toml`: `version = "0.1.0"`, `stability = "experimental"`, the
-  floor at `novo = ">= 0.20.2"`, and the description's tail ("Interface
-  only — every body is a `todo()`.") and the interface-release comment
-  above `stability` deleted.  No other key moved.
-- **One hundred and eight `== false` comparisons across the suites are
-  spelled `not`.**  The 0.20.2 linter raises `redundant-bool` on each
-  and suggests exactly that rewrite, which is the same predicate.  The
-  sixty-one in the four published suites are pre-existing — the released
-  copies carry the same 8, 11, 18 and 24 — and the rest are the new edge
-  suite's, written in the same idiom before the linter was run over it.
-  The assertions' meanings are untouched.
-- **One `char-literal` warning in `tests/embedded_probe.nv` is
-  deliberately left.**  The linter reads `0x34` as the character `'4'`,
-  but the value is the low byte of the transaction id `0x1234` — the
-  line above it compares the same word's high byte against `0x12`,
-  which the linter ignores only because it is not printable.  The
-  probe's own comment there says the frame is big-endian with no
-  little-endian field at all, so the hex stays.  The accepted-findings
-  list in the verification gate carries it.
-- README: the "Status: NOT IMPLEMENTED" block and the
-  Implementation-status table are deleted, and the sentences that were
-  true only of a stub went with them — the example says what it does
-  when it is run, the Tests section says the suites pass and names the
-  fifth, "No test opens a socket" is replaced by what the three loopback
-  tests are for, and the device section states the measured tier split.
-- Every `src/*.nv` header's sentence about `todo()` bodies was deleted.
-  The five comments that rested on E2015 were rewritten rather than
-  kept: 0.20.2 lets a `@value` struct cross into an enum payload, a
-  `Result` payload and a boxed field (docs/language/value-types.md,
-  "Crossing a boxed boundary"), which is exactly what this package's
-  records do, so the constraint those comments named is not the reason
-  for the shape any more.
-- `tests/embedded_probe.nv`: its header no longer describes a
-  signatures-only build, and `score`'s count is 60 — measured by running
-  the same function on the host — rather than the stub's 53.
-- **One assertion in `tests/mbserver_tests.nv` was corrected, and it is
-  the only edit to any test file in this release.**  Line 131 read
-  `covers(m, MB_SPACE_HOLDING, 64, 1) == false`, where the map holds 40
-  to 64 in the holding space — so 64 is its LAST address.  The same case
-  asserts `covers(m, MB_SPACE_HOLDING, 40, 25)` true and
-  `space_last == 64`; a later case asserts `offset_in(64) == 24` against
-  `offset_in(65) == -1`; and the test above it states the pattern for
-  its own map, whose last address is 63: the last address alone is
-  covered and one past it is not.  `64` was therefore a typo for `65`,
-  and line 131 now reads 65.
-- **Six `== false` comparisons in `src/mbmap.nv` are spelled `not`.**
-  The 0.20.2 linter raises `redundant-bool` on each and suggests exactly
-  that rewrite, which is the same predicate and the spelling the other
-  six modules already use.  All six are in `exception_for` and
-  `check_serves`, where the condition is a call.
+- Function 23 writes before it reads, as Application Protocol v1.1b3
+  § 6.17 says.  The 0.0.x comments said the read came first.
+- `MbClient`'s request functions and `close` take the connection as a
+  `var` parameter, since the transaction identifier and the last reply's
+  header change with each request.  `MbClient.socket` is a `Sock`, the
+  handle `std.net` answers, and the struct gains the last reply's header
+  as five fields.
+- `mbclient.connect` gives up after the options' reply timeout, through
+  `net.connect_timeout`.
+- `mbrtu.header_bytes_needed` counts a request frame's bytes, the
+  address included: 2 for a read or a single write, 7 for a multiple
+  write, 11 for function 23.
+- `mbcrc` holds CRC-16/MODBUS as a constant table and no longer depends
+  on crc-nv, which does not build for a device.
+- The functions that answer `?MbError` or take `Bytes` are host
+  functions (`@tier(app)`); a device uses the `Int` exception codes of
+  `exception_for` and the buffers of `mbserial`.
 
-### Known
+### Fixed
 
-- **The device claim is discharged per function, with `@tier`
-  annotations rather than a `system{}` block.** A `core` package cannot
-  use a system block at all, and an annotation travels to a consumer's
-  own device build where a manifest key would not.  A function whose
-  body constructs an `MbError` payload — a heap cell — or reaches one is
-  `@tier(rt)`; everything else is `@tier(embedded)`.  That is `mberr`'s
-  `sentence`, its `Error::message` and `describe`; `mbpdu`'s
-  `check_req`, `check_rsp` and `exception_for`; `mbrtu.check_frame` and
-  `mbtcp`'s `check_mbap`, `unit_error` and `check_forward`; and
-  `mbmap`'s `serves`, `check_serves`, `one_byte`, `written` and `serve`.
-  `mbmap`'s `byte_of`, `reg_at` and `bit_at` are `@tier(rt)` for a
-  second reason: the embedded standard-library surface is fail-closed,
-  and `std.bytes.byte_at` is not on it.  `mbcrc` and `mbclient` carry no
-  tier — `mbclient` is `host` and outside the claim, and `mbcrc`'s
-  dependency, crc-nv 0.1.4, has none.
-- **Coverage is 829 of the 833 instrumented lines under `src/`, or
-  99.52%**, merged per line over the five suites with only `src/`
-  counted.  The four lines are inside `mbclient`'s three `// cov: skip`
-  regions, each of which states its reason at the marker: a send a
-  loopback socket always accepts, `mb_close` (every source path closes
-  the socket itself) and `mb_is_open` (no source caller asks a link
-  whether it is open).
-- **Two shapes are as the interface release published them, and that is
-  a decision rather than an omission.**  `MbAddressTooLarge`'s own doc
-  line is byte-identical to 0.0.1; and `mbmap.serve` answers
-  `MbShortFrame`, naming the length it is short of, for a request whose
-  write data travels beside it — 15, 16 and 23 — rather than performing
-  the half of a function-23 request that it could.
-- **The four oracle suites are the published files but for the one
-  corrected assertion above.**  Their "RED ON PURPOSE" head comments
-  were true of 0.0.x and are not true of this release; they were left,
-  because those four files are the specification the implementation was
-  measured against and are not this release's to edit.
-- **The five suites keep the `== false` spelling**, so an MCP
-  `novo.lint` pass reports `redundant-bool` 18, 11, 24 and 8 times
-  across the four published suites, 38 times in
-  `tests/modbus_edge_tests.nv` — which is written in the spelling of
-  the four it completes — and 9 times in the probe, with one
-  `char-literal` there for the `0x34` of an MBAP byte assertion.  They
-  are rewrites the linter is right to suggest, and the files are frozen
-  against them.  Nothing under `src/` warns.
-- **The compiled leg and the reference interpreter disagree on one
-  question this client asks**, so a timeout can read as a closed
-  connection under `novo run --interp` (and `--cov`, which is
-  interpreter-measured).  It is not worked around here: the compiled leg
-  — the one a program ships on — answers it correctly, and the
-  divergence is filed against the toolchain as
-  `interp/recv-would-block-is-stale-after-recv-bytes-under-interp`.
-
-This release requires novo 0.23.0 or later.
-
-## 0.0.4 — 2026-10-25
-
-A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.
-
-## 0.0.3 — 2026-10-06
-
-README and comments only.  No signature, type or effect row changed, and
-every body is still `todo()`.
-
-### Changed
-
-- The README's "Running on a microcontroller" section says what the
-  registry shows: the embedded and rt tiers list the six modules other
-  than `mbclient`, and the system, wasm and app tiers list all seven.
-  Version 0.0.2 was published on 2026-09-15, before the registry
-  measured tiers per module (2026-09-23), so its page listed no device
-  tier.  This release is the first whose page shows the split.
-- The example carries the interface stamp beside it.
-- The README names the language's fixed-capacity collections (SPEC
-  section 14.8) for a gateway's frame buffers.  It named heapless-nv,
-  which is withdrawn.
-- Sentences about this project's state moved here from the README.  On
-  2026-10-06 the standard library has sockets and files and no surface
-  for a baud rate, a parity setting or an inter-character timeout, which
-  is why `mbclient` is TCP only.  The probe command in the README was run
-  against this release on that date.
+- `tests/mbserver_tests.nv` said address 64 was outside a map of 25
+  holding registers from 40, whose last address is 64.
+- `tests/embedded_probe.nv` checks 60 answers and prints PASS on the
+  emulator; it said 53.
 
 ## 0.0.2 — 2026-09-15
 

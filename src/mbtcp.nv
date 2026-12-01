@@ -1,52 +1,27 @@
-// mbtcp.nv — the MBAP header: the same protocol data unit, with a
+// mbtcp.nv — the MBAP header: the same protocol data unit in a
 // different envelope.
 //
-// SEVEN BYTES REPLACE THE ADDRESS AND THE CRC, and each of the three
-// substitutions is worth stating because each is a thing a reader
-// coming from RTU will get wrong:
+// Modbus TCP replaces RTU's address and CRC with a seven-byte header
+// (Messaging on TCP/IP v1.0b § 3.1.3):
 //
-//   * the CRC is gone, because TCP checksums the stream already — a
-//     Modbus TCP frame with a CRC in it is a frame with two extra
-//     bytes of payload that every server reads as data;
-//   * the length field replaces the silence, so framing is counting
-//     rather than timing, and an implementation over TCP never needs a
-//     microsecond timer at all;
-//   * and the TRANSACTION IDENTIFIER is new, and it is what makes TCP
-//     genuinely different: a client may have several requests
-//     outstanding on one connection, and replies may come back in any
-//     order.  RTU's one-at-a-time discipline comes from the wire; TCP
-//     has no such rule, and a client that assumed the next reply
-//     answers the last request eventually pairs a response with the
-//     wrong one.
+//   * there is no CRC, because TCP checks the stream;
+//   * the length field replaces the silence, so a receiver counts the
+//     bytes of a frame rather than timing the gaps between frames;
+//   * the transaction identifier pairs a reply with its request, since a
+//     client may have several requests outstanding on one connection.
 //
-// THE UNIT IDENTIFIER IS NOT AN IP ADDRESS.  It is RTU's unit address,
-// carried through because a Modbus TCP endpoint is very often a
-// GATEWAY onto an RS-485 line rather than a device: the transaction
-// identifier addresses the conversation and the unit identifier
-// addresses the device behind the gateway.  A client talking to a
-// device directly sends 0xFF, which is the conventional "not a
-// gateway" value and is not in the specification as a requirement —
-// which is why `MB_TCP_UNIT_NONE` is here with that said.
+// The unit identifier is RTU's unit address, carried for a gateway onto
+// a serial line: the transaction identifier addresses the conversation
+// and the unit identifier the device behind the gateway.  A client
+// talking to a device directly conventionally sends 0xFF,
+// `MB_TCP_UNIT_NONE`; the specification does not require it.
 //
-// THE PROTOCOL DATA UNIT IS UNCHANGED, and that is the point of the
-// split: `mbpdu` is the whole of Modbus and these two modules are
-// envelopes.  A gateway decodes one and re-encodes the other without
-// touching what is inside.
+// The protocol data unit inside is unchanged, so a gateway decodes one
+// envelope and encodes the other without reading what is inside.
 
-use std.list
 use mbpdu
+use mbrtu
 use mberr
-
-// The byte at `i` of a buffer, or 0 when `i` is outside it.
-//
-// A receive loop holds a partial frame and a header's length field is
-// input, so reading past what has arrived has to be a value rather than
-// a trap.
-@tier(embedded)
-fn byte_at(buf: [u8], i: Int) -> Int
-    if i < 0 or i >= list.len(buf)
-        return 0
-    buf[i]
 
 // ── The header ───────────────────────────────────────────────────────
 
@@ -82,7 +57,7 @@ struct MbMbap
     // The protocol identifier, which is 0 and nothing else.
     protocol: Int
     // How many bytes follow this field: the unit identifier plus the
-    // protocol data unit.  ONE more than the unit's length, which is
+    // protocol data unit.  One more than the unit's length, which is
     // the off-by-one every first implementation makes.
     length: Int
     // The unit identifier — RTU's address, carried through for a
@@ -105,11 +80,8 @@ struct MbMbap
 // ```
 pub @tier(embedded)
 fn mbap(transaction: Int, unit: Int, pdu_len: Int) -> MbMbap []
-    // The length field is computed rather than taken, because it is the
-    // one field with a right answer and the one every implementation
-    // gets wrong: it counts the unit identifier as well.
-    MbMbap { transaction: transaction, protocol: MB_TCP_PROTOCOL_ID,
-             length: pdu_len + 1, unit: unit }
+    MbMbap { transaction: transaction & 0xFFFF, protocol: MB_TCP_PROTOCOL_ID, length: pdu_len + 1,
+             unit: unit & 0xFF }
 
 // The transaction identifier.
 pub @tier(embedded)
@@ -158,65 +130,48 @@ fn mbap_pdu_len(h: MbMbap) -> Int []
 // ```
 pub @tier(embedded)
 fn mbap_byte(h: MbMbap, i: Int) -> Int []
-    if i < 0
-        return 0
-    // Four sixteen-bit fields and then the unit identifier, and the
-    // first three of them are two bytes each: nothing here is
-    // little-endian, which is the other difference from RTU.
     if i == 0
-        return (h.transaction >>> 8) & 0xFF
+        return (h.transaction >> 8) & 0xFF
     if i == 1
         return h.transaction & 0xFF
     if i == 2
-        return (h.protocol >>> 8) & 0xFF
+        return (h.protocol >> 8) & 0xFF
     if i == 3
         return h.protocol & 0xFF
     if i == 4
-        return (h.length >>> 8) & 0xFF
+        return (h.length >> 8) & 0xFF
     if i == 5
         return h.length & 0xFF
     if i == 6
-        return h.unit
-    0
+        return h.unit & 0xFF
+    0 - 1
 
 // Decode a header from the seven bytes at `off`.
 //
 // Answers a zeroed header when fewer than seven bytes are available,
-// so that a receive loop allocates nothing; `check_mbap` is the
-// refusal beside it.
+// because a `@value` struct cannot be a `Result` payload (E2015);
+// `check_mbap` is the refusal beside it.
 pub @tier(embedded)
 fn mbap_decode(buf: [u8], off: Int) -> MbMbap []
-    // Seven bytes or nothing: a header is not partly a header, and a
-    // zeroed one is what `check_mbap` refuses.
     if off < 0 or off + MB_MBAP_LEN > list.len(buf)
         return MbMbap { transaction: 0, protocol: 0, length: 0, unit: 0 }
-    MbMbap { transaction: byte_at(buf, off) * 256 + byte_at(buf, off + 1),
-             protocol: byte_at(buf, off + 2) * 256 + byte_at(buf, off + 3),
-             length: byte_at(buf, off + 4) * 256 + byte_at(buf, off + 5),
-             unit: byte_at(buf, off + 6) }
+    MbMbap { transaction: be16_at(buf, off), protocol: be16_at(buf, off + 2),
+             length: be16_at(buf, off + 4), unit: buf[off + 6] as Int }
 
 // Why a header cannot be acted on, or nothing.
 //
 // A protocol identifier that is not 0, a length field of 0 or 1 — no
 // protocol data unit at all — or one claiming more than the 253-byte
 // ceiling the serial framing imposed on everything.
-pub @tier(rt)
+pub @tier(app)
 fn check_mbap(h: MbMbap) -> ?MbError []
-    // The protocol identifier first, because a header that is not
-    // Modbus says nothing about what its other fields mean.
     if h.protocol != MB_TCP_PROTOCOL_ID
         return Some(MbNotModbus(h.protocol))
-    // A length of 0 or 1 leaves no protocol data unit at all, and
-    // three is the shortest one Modbus has: a function code with its
-    // high bit set and a reason, which is an exception response.
-    if h.length < 3
-        return Some(MbShortFrame(want: 3, have: h.length))
-    // The ceiling is the serial framing's, inherited — the length
-    // field counts the unit identifier, so it is the protocol data
-    // unit plus one.
-    if h.length > mbpdu.MB_MAX_PDU_LEN + 1
-        return Some(MbFrameTooLong(h.length))
-    return None
+    if h.length < 2
+        return Some(MbShortFrame(2, h.length))
+    if h.length - 1 > mbpdu.MB_MAX_PDU_LEN
+        return Some(MbFrameTooLong(h.length + 6))
+    None
 
 // ── Framing by counting ──────────────────────────────────────────────
 
@@ -230,7 +185,7 @@ fn check_mbap(h: MbMbap) -> ?MbError []
 // ```
 pub @tier(embedded)
 fn frame_len(pdu_len: Int) -> Int []
-    MB_MBAP_LEN + pdu_len
+    pdu_len + MB_MBAP_LEN
 
 // The largest Modbus TCP frame: 260 bytes.
 //
@@ -262,36 +217,30 @@ pub const MB_TCP_HEADER_PREFIX = 6
 // ```
 pub @tier(embedded)
 fn bytes_needed(buf: [u8], off: Int, have: Int) -> Int []
-    // Six bytes, and no more, is what the length field needs: it ends
-    // at offset 5, which is the whole of framing over TCP.
     if have < MB_TCP_HEADER_PREFIX
         return MB_TCP_HEADER_PREFIX - have
-    let length = byte_at(buf, off + 4) * 256 + byte_at(buf, off + 5)
-    // The length field counts the unit identifier, so a whole frame is
-    // six bytes plus what the field says — the seventh header byte is
-    // inside the count rather than in front of it.
-    let total = MB_TCP_HEADER_PREFIX + length
-    if have < total
-        return total - have
-    0
+    if off < 0 or off + MB_TCP_HEADER_PREFIX > list.len(buf)
+        return MB_TCP_HEADER_PREFIX
+    let total = MB_TCP_HEADER_PREFIX + be16_at(buf, off + 4)
+    if have >= total
+        return 0
+    total - have
 
 // Whether the bytes at `off` hold at least one complete frame.
 pub @tier(embedded)
 fn frame_complete(buf: [u8], off: Int, have: Int) -> Bool []
-    bytes_needed(buf, off, have) == 0
+    have >= MB_TCP_HEADER_PREFIX and bytes_needed(buf, off, have) == 0
 
 // Where the protocol data unit begins inside a frame: 7.
 pub @tier(embedded)
 fn pdu_offset() -> Int []
-    // The header, and then the protocol data unit: there is no CRC, and
-    // no address byte either.
     MB_MBAP_LEN
 
 // ── Pairing a reply with its request ─────────────────────────────────
 
 // Whether a reply's header answers a request's.
 //
-// The transaction identifier AND the unit identifier both have to
+// The transaction identifier and the unit identifier both have to
 // match.  Only the first is obvious; the second matters for a gateway,
 // where two devices behind one connection can be asked the same thing
 // and a client that checked only the transaction would accept either
@@ -308,10 +257,7 @@ fn pdu_offset() -> Int []
 // ```
 pub @tier(embedded)
 fn mbap_answers(r: MbMbap, q: MbMbap) -> Bool []
-    // Both fields, because a gateway may reuse one transaction
-    // identifier across the devices behind it and a client that checked
-    // only that would accept the wrong device's answer.
-    r.transaction == q.transaction and r.unit == q.unit
+    r.transaction == q.transaction and r.unit == q.unit and r.protocol == q.protocol
 
 // The next transaction identifier after this one, wrapping at 65536.
 //
@@ -328,8 +274,6 @@ fn mbap_answers(r: MbMbap, q: MbMbap) -> Bool []
 // ```
 pub @tier(embedded)
 fn next_transaction(transaction: Int) -> Int []
-    // Sixteen bits, so the wrap is a mask rather than a comparison:
-    // 65535 answers 0 rather than 65536, which is not a wire value.
     (transaction + 1) & 0xFFFF
 
 // ── The RTU bridge ───────────────────────────────────────────────────
@@ -341,8 +285,6 @@ fn next_transaction(transaction: Int) -> Int []
 // gateway is the reason both envelopes exist in one package.
 pub @tier(embedded)
 fn from_rtu(transaction: Int, rtu_address: Int, pdu_len: Int) -> MbMbap []
-    // The unit identifier is the address, unchanged: a gateway names
-    // the device behind it in the same field the serial frame does.
     mbap(transaction, rtu_address, pdu_len)
 
 // The RTU address a gateway uses when it forwards this header onto a
@@ -355,28 +297,18 @@ fn from_rtu(transaction: Int, rtu_address: Int, pdu_len: Int) -> MbMbap []
 // frame to forward, and `check_forward` is the refusal.
 pub @tier(embedded)
 fn to_rtu_address(h: MbMbap) -> Int []
-    // "Not a gateway" is not an address: 0xFF is the reserved end of the
-    // serial range, so the substitution is this package's own "no
-    // value", which `check_forward` refuses to let a caller forward.
-    if h.unit == MB_TCP_UNIT_NONE
+    if h.unit == MB_TCP_UNIT_NONE or h.unit > mbrtu.MB_ADDR_MAX
         return 0 - 1
     h.unit
 
-// The one thing about a header that is right for TCP and wrong for a
-// serial line: "not a gateway" is a unit identifier with no device
-// address behind it, and forwarding it would address the reserved end
-// of the range.
-@tier(rt)
-fn unit_error(h: MbMbap) -> ?MbError
-    if h.unit == MB_TCP_UNIT_NONE
-        return Some(MbBadUnitAddress(h.unit))
-    return None
-
 // Why a TCP frame cannot be forwarded onto a serial line, or nothing.
-pub @tier(rt)
+pub @tier(app)
 fn check_forward(h: MbMbap) -> ?MbError []
-    // The header's own fields first, because a frame that is not Modbus
-    // is not one to build a serial frame from.
-    match check_mbap(h)
-        Some(e) => Some(e)
-        None    => unit_error(h)
+    if h.unit < 0 or h.unit > mbrtu.MB_ADDR_MAX
+        return Some(MbBadUnitAddress(h.unit))
+    None
+
+// The big-endian word at `off`.
+@tier(embedded)
+fn be16_at(buf: [u8], off: Int) -> Int
+    (buf[off] as Int << 8) | buf[off + 1] as Int

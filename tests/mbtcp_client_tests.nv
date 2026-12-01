@@ -1,0 +1,413 @@
+// mbtcp_client_tests.nv — the Modbus TCP client against a socket on
+// this host, and the client over a recorded transport.
+//
+// One process plays both ends without a second thread.  The test
+// listens on a loopback port the kernel chooses, the client connects
+// (the kernel completes the connection from the listen backlog), the
+// test accepts it and writes the server's reply into the socket before
+// the client sends its request.  The client sends, reads the reply the
+// kernel has been holding, and returns; the test then reads the request
+// it sent and checks every byte.  The reply carries the transaction
+// identifier `client_transaction` says the request will use.
+
+use std.test
+use std.bytes
+use mbpdu
+use mbtcp
+use mbmap
+use mbclient
+use mberr
+
+// The bytes of a Modbus TCP frame: the MBAP header for `tid` and
+// `unit`, then the protocol data unit.
+fn tcp_frame(tid: Int, unit: Int, pdu: [Int]) -> Bytes
+    let h = mbtcp.mbap(tid, unit, list.len(pdu))
+    var out = bytes.zeros(0)
+    for i in 0..7
+        out = out + bytes.u8(mbtcp.mbap_byte(h, i))
+    for b in pdu
+        out = out + bytes.u8(b)
+    out
+
+// A connected client and the server's end of its socket, or None.
+struct Pair
+    var client: MbClient
+    srv: Sock
+    listener: Sock
+
+fn pair(o: MbOptions) -> ?Pair [net]
+    match net.listen_on("127.0.0.1", 0)
+        None    => None
+        Some(l) =>
+            match mbclient.connect("127.0.0.1", net.local_port(l), o)
+                Err(_) => None
+                Ok(c)  =>
+                    match net.accept(l)
+                        None           => None
+                        Some((srv, _)) => Some(Pair { client: c, srv: srv, listener: l })
+
+fn quick() -> MbOptions
+    mbclient.options(300, 0, 1, 1, 0, 1)
+
+fn done(var p: Pair) [net]
+    let _ = mbclient.close(var p.client)
+    net.close(p.srv)
+    net.close(p.listener)
+
+// The bytes the server received.
+fn received(p: Pair) -> Bytes [net]
+    net.recv_bytes(p.srv, 512) ?? bytes.zeros(0)
+
+@test
+fn test_each_request_reaches_the_server_and_its_reply_comes_back() [io, net, time]
+    match pair(quick())
+        None    => test.fail("no loopback connection")
+        Some(p) =>
+            var c = p.client
+            test.assert_eq(mbclient.client_host(c), "127.0.0.1")
+            test.assert_eq(mbclient.timeout_ms(mbclient.client_options(c)), 300)
+
+            var tid = mbclient.client_transaction(c)
+            let _a = net.send_bytes(p.srv, tcp_frame(tid, 1, [3, 4, 0, 7, 0, 9]))
+            match mbclient.read_holding(var c, 0x10, 2)
+                Ok(d)  =>
+                    test.assert_eq(mbmap.reg_at(d, 0), 7)
+                    test.assert_eq(mbmap.reg_at(d, 1), 9)
+                Err(e) => test.fail(e.message())
+            test.assert_eq(bytes.to_hex(received(p)), bytes.to_hex(tcp_frame(tid, 1, [3, 0, 0x10, 0, 2])))
+            test.assert_eq(mbpdu.rsp_byte_count(mbclient.last_response(c)), 4)
+
+            tid = mbclient.client_transaction(c)
+            let _b = net.send_bytes(p.srv, tcp_frame(tid, 1, [4, 2, 0x12, 0x34]))
+            match mbclient.read_input(var c, 0, 1)
+                Ok(d)  => test.assert_eq(mbmap.reg_at(d, 0), 0x1234)
+                Err(e) => test.fail(e.message())
+            let _rb = received(p)
+
+            tid = mbclient.client_transaction(c)
+            let _c = net.send_bytes(p.srv, tcp_frame(tid, 1, [1, 1, 0x05]))
+            match mbclient.read_coils(var c, 0, 3)
+                Ok(d)  => test.assert(mbmap.bit_at(d, 2))
+                Err(e) => test.fail(e.message())
+            let _rc = received(p)
+
+            tid = mbclient.client_transaction(c)
+            let _d = net.send_bytes(p.srv, tcp_frame(tid, 1, [2, 1, 0x02]))
+            match mbclient.read_discrete(var c, 0, 2)
+                Ok(d)  => test.assert(mbmap.bit_at(d, 1))
+                Err(e) => test.fail(e.message())
+            let _rd = received(p)
+
+            tid = mbclient.client_transaction(c)
+            let _e = net.send_bytes(p.srv, tcp_frame(tid, 1, [6, 0, 5, 0xBE, 0xEF]))
+            match mbclient.write_holding(var c, 5, 0xBEEF)
+                Ok(d)  => test.assert_eq(bytes.len(d), 0)
+                Err(e) => test.fail(e.message())
+            test.assert_eq(bytes.to_hex(received(p)), bytes.to_hex(tcp_frame(tid, 1, [6, 0, 5, 0xBE, 0xEF])))
+            test.assert_eq(mbpdu.rsp_value(mbclient.last_response(c)), 0xBEEF)
+
+            tid = mbclient.client_transaction(c)
+            let _f = net.send_bytes(p.srv, tcp_frame(tid, 1, [5, 0, 2, 0xFF, 0]))
+            match mbclient.write_coil(var c, 2, true)
+                Ok(_)  => test.assert(true)
+                Err(e) => test.fail(e.message())
+            let _rf = received(p)
+
+            tid = mbclient.client_transaction(c)
+            let _f2 = net.send_bytes(p.srv, tcp_frame(tid, 1, [5, 0, 2, 0, 0]))
+            match mbclient.write_coil(var c, 2, false)
+                Ok(_)  => test.assert(true)
+                Err(e) => test.fail(e.message())
+            let _rf2 = received(p)
+
+            tid = mbclient.client_transaction(c)
+            let _g = net.send_bytes(p.srv, tcp_frame(tid, 1, [16, 0, 1, 0, 2]))
+            match mbclient.write_holdings(var c, 1, 2, bytes.u16_be(1) + bytes.u16_be(2))
+                Ok(_)  => test.assert(true)
+                Err(e) => test.fail(e.message())
+            test.assert_eq(bytes.to_hex(received(p)),
+                           bytes.to_hex(tcp_frame(tid, 1, [16, 0, 1, 0, 2, 4, 0, 1, 0, 2])))
+
+            tid = mbclient.client_transaction(c)
+            let _h = net.send_bytes(p.srv, tcp_frame(tid, 1, [15, 0, 0, 0, 3]))
+            match mbclient.write_coils(var c, 0, 3, bytes.u8(5))
+                Ok(_)  => test.assert(true)
+                Err(e) => test.fail(e.message())
+            let _rh = received(p)
+
+            tid = mbclient.client_transaction(c)
+            let _i = net.send_bytes(p.srv, tcp_frame(tid, 1, [23, 2, 0, 8]))
+            match mbclient.read_write_holdings(var c, 0, 1, 4, 1, bytes.u16_be(8))
+                Ok(d)  => test.assert_eq(mbmap.reg_at(d, 0), 8)
+                Err(e) => test.fail(e.message())
+            let _ri = received(p)
+
+            tid = mbclient.client_transaction(c)
+            let _j = net.send_bytes(p.srv, tcp_frame(tid, 1, [3, 2, 0, 1]))
+            match mbclient.request(var c, mbpdu.read_req(3, 0, 1), bytes.zeros(0))
+                Ok(d)  => test.assert_eq(mbmap.reg_at(d, 0), 1)
+                Err(e) => test.fail(e.message())
+            let _rj = received(p)
+            var q = p
+            q.client = c
+            done(var q)
+
+@test
+fn test_an_exception_is_an_answer_and_a_busy_one_is_asked_again() [io, net, time]
+    match pair(mbclient.options(300, 1, 1, 2, 0, 1))
+        None    => test.fail("no loopback connection")
+        Some(p) =>
+            var c = p.client
+            var tid = mbclient.client_transaction(c)
+            let _a = net.send_bytes(p.srv, tcp_frame(tid, 1, [0x83, 2]))
+            match mbclient.read_holding(var c, 60, 10)
+                Ok(d)  => test.assert_eq(bytes.len(d), 0)
+                Err(e) => test.fail(e.message())
+            let r = mbclient.last_response(c)
+            test.assert(mbpdu.rsp_is_exception(r))
+            test.assert_eq(mbpdu.rsp_exception(r), 2)
+            let _ra = received(p)
+
+            test.case("exception 6 is retried once, and the second answer is the data")
+            tid = mbclient.client_transaction(c)
+            let _b = net.send_bytes(p.srv, tcp_frame(tid, 1, [0x83, 6]) + tcp_frame(tid + 1, 1, [3, 2, 0, 3]))
+            match mbclient.read_holding(var c, 0, 1)
+                Ok(d)  => test.assert_eq(mbmap.reg_at(d, 0), 3)
+                Err(e) => test.fail(e.message())
+            test.assert_eq(mbclient.client_transaction(c), tid + 2)
+            let _rb = received(p)
+            var q = p
+            q.client = c
+            done(var q)
+
+// Sends `reply` ahead of a one-register read and answers the read's
+// outcome.
+fn one_read(o: MbOptions, reply: [Int], tid_shift: Int,
+            unit: Int) -> Result<Bytes, MbError> [net, time]
+    match pair(o)
+        None    => Err(MbTransportFailed("no loopback connection"))
+        Some(p) =>
+            var c = p.client
+            let tid = mbclient.client_transaction(c) + tid_shift
+            let _s = net.send_bytes(p.srv, tcp_frame(tid, unit, reply))
+            let answer = mbclient.read_holding(var c, 0, 1)
+            var q = p
+            q.client = c
+            done(var q)
+            answer
+
+fn failed_with(answer: Result<Bytes, MbError>, word: Str) -> Bool
+    match answer
+        Ok(_)  => false
+        Err(e) => str.contains(e.message(), word)
+
+@test
+fn test_a_reply_that_does_not_answer_the_request_is_a_fault() [io, net, time]
+    test.case("another transaction")
+    test.assert(failed_with(one_read(quick(), [3, 2, 0, 1], 1, 1), "transaction"))
+    test.case("another unit")
+    test.assert(failed_with(one_read(quick(), [3, 2, 0, 1], 0, 2), "unit"))
+    test.case("another function")
+    test.assert(failed_with(one_read(quick(), [4, 2, 0, 1], 0, 1), "function"))
+    test.case("a length field longer than the reply's own byte count")
+    test.assert(failed_with(one_read(quick(), [3, 2, 0, 1, 0, 0], 0, 1), "ended after"))
+
+@test
+fn test_a_reply_that_is_not_modbus_or_too_long_is_a_fault() [io, net, time]
+    match pair(quick())
+        None    => test.fail("no loopback connection")
+        Some(p) =>
+            var c = p.client
+            let tid = mbclient.client_transaction(c)
+            let bad: [Int] = [(tid >> 8) & 255, tid & 255, 0, 1, 0, 3, 1, 3, 0]
+            var wire = bytes.zeros(0)
+            for b in bad
+                wire = wire + bytes.u8(b)
+            let _s = net.send_bytes(p.srv, wire)
+            test.assert(failed_with(mbclient.read_holding(var c, 0, 1), "protocol identifier"))
+            let _r = received(p)
+            test.case("a length field of 1000 and 300 bytes behind it")
+            let tid2 = mbclient.client_transaction(c)
+            var long = bytes.u16_be(tid2) + bytes.u16_be(0) + bytes.u16_be(1000)
+            long = long + bytes.zeros(300)
+            let _l = net.send_bytes(p.srv, long)
+            test.assert(failed_with(mbclient.read_holding(var c, 0, 1), "longer"))
+            var q = p
+            q.client = c
+            done(var q)
+
+@test
+fn test_silence_is_a_timeout_after_the_retries() [io, net, time]
+    match pair(mbclient.options(100, 1, 1, 1, 0, 1))
+        None    => test.fail("no loopback connection")
+        Some(p) =>
+            var c = p.client
+            let answer = mbclient.read_holding(var c, 0, 1)
+            test.assert(failed_with(answer, "no reply within 100 ms"))
+            test.assert_eq(mbclient.client_transaction(c), 3)
+            var q = p
+            q.client = c
+            done(var q)
+
+@test
+fn test_a_closed_server_is_a_transport_fault() [io, net, time]
+    match pair(mbclient.options(300, 1, 1, 1, 0, 1))
+        None    => test.fail("no loopback connection")
+        Some(p) =>
+            var c = p.client
+            net.close(p.srv)
+            test.assert(failed_with(mbclient.read_holding(var c, 0, 1), "transport failed"))
+            let _ = mbclient.close(var c)
+            test.case("closing twice is not an error, and a closed client refuses before it sends")
+            test.assert(mberr.is_retryable(MbTimedOut(1)))
+            match mbclient.close(var c)
+                Some(_) => test.fail("a second close refused")
+                None    => test.assert(true)
+            test.assert(failed_with(mbclient.read_holding(var c, 0, 1), "closed"))
+            net.close(p.listener)
+
+@test
+fn test_a_request_is_refused_before_it_is_sent() [io, net, time]
+    match pair(quick())
+        None    => test.fail("no loopback connection")
+        Some(p) =>
+            var c = p.client
+            test.assert(failed_with(mbclient.read_holding(var c, 0, 126), "126"))
+            test.assert(failed_with(mbclient.write_holdings(var c, 0, 2, bytes.u16_be(1)), "ended after"))
+            var q = p
+            q.client = c
+            done(var q)
+
+@test
+fn test_connecting_to_a_closed_port_is_a_transport_fault() [io, net]
+    match net.listen_on("127.0.0.1", 0)
+        None    => test.fail("no listener")
+        Some(l) =>
+            let port = net.local_port(l)
+            net.close(l)
+            match mbclient.connect("127.0.0.1", port, quick())
+                Ok(_)  => test.fail("connected to a closed port")
+                Err(e) => test.assert(mberr.is_retryable(e))
+
+// ── The client over a recorded transport ─────────────────────────────
+
+var tape_reply: Bytes     = bytes.zeros(0)
+var tape_at: Int          = 0
+var tape_send_fails: Bool = false
+var tape_recv_fails: Bool = false
+
+struct Tape
+    id: Int
+
+impl MbTransport[mutate] for Tape
+    fn mb_send(self, frame: Bytes) -> ?MbError [mutate]
+        if tape_send_fails
+            return Some(MbTransportFailed("send refused"))
+        None
+
+    fn mb_recv(self, max: Int) -> Result<Bytes, MbError> [mutate]
+        if tape_recv_fails
+            return Err(MbTransportFailed("receive refused"))
+        let n = bytes.len(tape_reply) - tape_at
+        var k = max
+        if k > n
+            k = n
+        let out = bytes.slice(tape_reply, tape_at, tape_at + k)
+        tape_at = tape_at + k
+        Ok(out)
+
+    fn mb_close(self) -> ?MbError [mutate]
+        None
+
+    fn mb_is_open(self) -> Bool
+        true
+
+fn tape(reply: Bytes) [mutate]
+    tape_reply = bytes.clone(reply)
+    tape_at = 0
+    tape_send_fails = false
+    tape_recv_fails = false
+
+fn rtu(body: [Int]) -> Bytes
+    var out = bytes.zeros(0)
+    for b in body
+        out = out + bytes.u8(b)
+    let c = mbcrc_of(out)
+    out + bytes.u8(c & 255) + bytes.u8(c >> 8)
+
+fn mbcrc_of(b: Bytes) -> Int
+    var c = 0xFFFF
+    for i in 0..bytes.len(b)
+        c = c ^ (bytes.byte_at(b, i) ?? 0)
+        for _k in 0..8
+            if (c & 1) == 1
+                c = (c >> 1) ^ 0xA001
+            else
+                c = c >> 1
+    c
+
+fn rtu_read(address: Int) -> Result<Bytes, MbError> [mutate]
+    mbclient.exchange_rtu(Tape { id: 0 }, mbclient.options(10, 0, 1, 1, 0, 1), address,
+                          mbpdu.read_req(3, 0, 1), bytes.zeros(0), 0)
+
+@test
+fn test_the_tcp_exchange_over_a_transport() [io, mutate]
+    let o = mbclient.options(10, 0, 1, 1, 0, 1)
+    tape(tcp_frame(0, 1, [3, 2, 0, 5]))
+    match mbclient.exchange(Tape { id: 0 }, o, mbpdu.read_req(3, 0, 1), bytes.zeros(0))
+        Ok(d)  => test.assert_eq(mbmap.reg_at(d, 0), 5)
+        Err(e) => test.fail(e.message())
+    tape(tcp_frame(0, 2, [3, 2, 0, 5]))
+    test.assert(failed_with(mbclient.exchange(Tape { id: 0 }, o, mbpdu.read_req(3, 0, 1), bytes.zeros(0)), "unit"))
+    var notmb = bytes.u16_be(0) + bytes.u16_be(9) + bytes.u16_be(3) + bytes.u8(1) + bytes.u8(3) + bytes.u8(0)
+    tape(notmb)
+    test.assert(failed_with(mbclient.exchange(Tape { id: 0 }, o, mbpdu.read_req(3, 0, 1), bytes.zeros(0)), "protocol"))
+    tape(bytes.u16_be(0) + bytes.u16_be(0) + bytes.u16_be(1000) + bytes.zeros(300))
+    test.assert(failed_with(mbclient.exchange(Tape { id: 0 }, o, mbpdu.read_req(3, 0, 1), bytes.zeros(0)), "longer"))
+    tape(tcp_frame(0, 1, [4, 2, 0, 5]))
+    test.assert(failed_with(mbclient.exchange(Tape { id: 0 }, o, mbpdu.read_req(3, 0, 1), bytes.zeros(0)), "function"))
+    test.case("refusals before anything is sent")
+    test.assert(failed_with(mbclient.exchange(Tape { id: 0 }, o, mbpdu.read_req(3, 0, 200), bytes.zeros(0)), "200"))
+    test.assert(failed_with(mbclient.exchange(Tape { id: 0 }, o, mbpdu.write_multiple_req(16, 0, 1), bytes.zeros(0)),
+        "ended after"))
+
+@test
+fn test_the_rtu_exchange_over_a_transport() [io, mutate]
+    tape(rtu([1, 3, 2, 0, 9]))
+    match rtu_read(1)
+        Ok(d)  => test.assert_eq(mbmap.reg_at(d, 0), 9)
+        Err(e) => test.fail(e.message())
+    test.case("a broadcast is sent and nothing is waited for")
+    tape(bytes.zeros(0))
+    match rtu_read(0)
+        Ok(d)  => test.assert_eq(bytes.len(d), 0)
+        Err(e) => test.fail(e.message())
+    tape(rtu([2, 3, 2, 0, 9]))
+    test.assert(failed_with(rtu_read(1), "unit"))
+    tape(rtu([1, 3, 2, 0, 9]) + bytes.zeros(0))
+    tape_reply = bytes.set_u8(tape_reply, 6, 0)
+    test.assert(failed_with(rtu_read(1), "CRC"))
+    tape(rtu([1, 7, 2, 0, 9]))
+    test.assert(failed_with(rtu_read(1), "function"))
+    tape(rtu([1, 3, 2, 0, 9]) + bytes.zeros(0))
+    tape_send_fails = true
+    test.assert(failed_with(rtu_read(1), "send refused"))
+    tape(rtu([1, 3, 2, 0, 9]))
+    tape_recv_fails = true
+    test.assert(failed_with(rtu_read(1), "receive refused"))
+    test.case("refusals before anything is sent")
+    test.assert(failed_with(rtu_read(248), "248"))
+    test.assert(failed_with(mbclient.exchange_rtu(Tape { id: 0 }, mbclient.default_options(), 1,
+                                                  mbpdu.read_req(3, 0, 200), bytes.zeros(0), 0),
+                                                  "200"))
+    test.assert(failed_with(mbclient.exchange_rtu(Tape { id: 0 }, mbclient.default_options(), 1,
+                                                  mbpdu.write_multiple_req(16, 0, 1), bytes.zeros(0), 0),
+                                                  "ended after"))
+
+@test
+fn test_the_poll_arithmetic_at_its_edges() [io]
+    test.assert_eq(mbclient.requests_per_interval(8, 8, 0, 1000), 285)
+    test.assert_eq(mbclient.split_len(100, 10, 10), 0)
+    test.assert_eq(mbclient.backoff_for(mbclient.options(1, 0, 100, 2000, 0, 1), 20), 2000)
+    test.case("a doubling that passes the ceiling on the last step is held to it")
+    test.assert_eq(mbclient.backoff_for(mbclient.options(1, 0, 100, 300, 0, 1), 2), 300)
